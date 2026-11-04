@@ -1158,6 +1158,9 @@ switch (key) {
     case SDLK_BACKSLASH:
         return SIM_KEY_BACKSLASH;
 
+    case SDLK_LESS:
+        return SIM_KEY_LEFT_BACKSLASH;
+
     case SDLK_RIGHTBRACKET:
         return SIM_KEY_RIGHT_BRACKET;
 
@@ -2668,7 +2671,16 @@ if (!fullname)
 if (1) {
     SDL_Surface *sshot = sim_end ? SDL_CreateRGBSurface(0, vptr->vid_width, vptr->vid_height, 32, 0x00ff0000, 0x0000ff00, 0x000000ff, 0xff000000) :
                                    SDL_CreateRGBSurface(0, vptr->vid_width, vptr->vid_height, 32, 0x0000ff00, 0x000ff000, 0xff000000, 0x000000ff) ;
-    SDL_RenderReadPixels(vptr->vid_renderer, NULL, SDL_PIXELFORMAT_ARGB8888, sshot->pixels, sshot->pitch);
+    if (!sshot) {
+        free(fullname);
+        return SCPE_MEM;
+        }
+    if (SDL_RenderReadPixels(vptr->vid_renderer, NULL, SDL_PIXELFORMAT_ARGB8888, sshot->pixels, sshot->pitch) != 0) {
+        SDL_FreeSurface(sshot);
+        free(fullname);
+        sim_printf ("Error creating screenshot: %s\n", SDL_GetError());
+        return SCPE_ARG | SCPE_NOMESSAGE;
+        }
 #if defined(HAVE_LIBPNG)
     if (!match_ext (filename, "bmp")) {
         snprintf (fullname, strlen(filename) + 5, "%s%s", filename, match_ext (filename, "png") ? "" : ".png");
@@ -2718,6 +2730,8 @@ else {
     }
 strncpy (name, _screenshot_filename, n);
 for (vptr = &vid_first; vptr != NULL; vptr = vptr->next) {
+    if (vptr->vid_width == 0)
+        continue;
     if (vid_active > 1)
         snprintf (name + n, strlen(_screenshot_filename) + 5 - n, "%d%s", i++, extension);
     else
