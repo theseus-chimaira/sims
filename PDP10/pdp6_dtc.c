@@ -1395,6 +1395,14 @@ dtc_attach (UNIT *uptr, CONST char *cptr)
         uptr->capac, uptr->fileref);
     uptr->flags = uptr->flags | UNIT_BUF;                   /* set buf flag */
     uptr->pos = DT_EZLIN;                                   /* beyond leader */
+    /* A physically reattached reel starts with a fresh transport state.
+       A prior detached unit may still hold the old motion/command state
+       even though its file buffer and tape position have been replaced.
+       Retaining that stale state makes post-error revalidation of the same
+       physical media fail, particularly for the upper Type-551 units. */
+    uptr->DSTATE = DTC_FEND;
+    uptr->CMD = 0;
+    uptr->DELAY = 0;
     return SCPE_OK;
 }
 
@@ -1454,8 +1462,10 @@ dtc_detach (UNIT* uptr)
         return SCPE_OK;
     if (sim_is_active (uptr)) {
         sim_cancel (uptr);
-        uptr->CMD = uptr->pos = 0;
     }
+    uptr->CMD = uptr->pos = 0;
+    uptr->DELAY = 0;
+    uptr->DSTATE = DTC_FEND;
     if (uptr->hwmark && ((uptr->flags & UNIT_RO) == 0))     /* any data? */
         dtc_flush (uptr);                                   /* end if hwmark */
     free (uptr->filebuf);                                   /* release buf */
