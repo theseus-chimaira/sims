@@ -206,23 +206,18 @@ dsk_devio(uint32 dev, uint64 *data) {
           clr_interrupt(dev);
           if (*data & SCL)
               dsk_status &= ~(ADE|CME|DCE|DRL|FER|PER|RCE|SECT_END);
-          /* CLEAR during address acquisition cancels the selected seek.
-             No sector has started, so there is nothing to drain. Do not
-             leave the old unit's event running against a new address. */
-          if ((*data & CLR) && (dsk_octflp & (SNA|ADT|DFR))) {
-              sim_cancel(uptr);
-              uptr->DATAPTR = 0;
-              dsk_octflp = IDS;
-              dsk_cmd = *data & ~(CMD|END|CLR|SCL);
           /* If disk controller is busy */
-          } else if (dsk_octflp & (ALS|CMS|SCS|SCE)) {
+          if (dsk_octflp & (ALS|CMS|SCS|SCE)) {
               /* Only update IRQ flags and stop flags */
               dsk_cmd &= END|CLR|CMD;
               dsk_cmd |= *data & ~(CMD|SCL);
           } else {
-              dsk_cmd &= END|CLR;
-              dsk_cmd |= *data & ~(SCL);
+              /* CONO reloads the command buffer (H-270, p. 3-8).
+                 A previous failed seek must not retain END/CLR. */
+              dsk_cmd = *data & ~SCL;
           }
+          if (dsk_cmd & CLR)
+              dsk_cmd |= END;
           if ((dsk_cmd & EIS) != 0 && dsk_octflp == IDS)
               set_interrupt(dev, dsk_cmd);
           if ((dsk_cmd & EFE) != 0 && (dsk_status & (FER|PER|WLE|RCE|DRL)) != 0)
@@ -241,16 +236,15 @@ dsk_devio(uint32 dev, uint64 *data) {
      case DATAO:
           sim_debug(DEBUG_DATAIO, &dsk_dev, "DSK %03o DATO %012llo, PC=%o %03o\n",
                    dev, *data, kx10_pc, dsk_octflp);
-          /* If not in right state we can't change it */
-          if (dsk_octflp & (SCE|SCS|CMS|ALS))
+          /* Only IDS and ADT accept DATAO (H-270, pp. 2-11, 3-11). */
+          if ((dsk_octflp & (IDS|ADT)) == 0)
               break;
           /* Zero lower 3 bits of sector if read next sector set */
           if (*data & 01000000LL)
               *data &= ~07LL;
 
-          /* DATAO restarts address acquisition, including when a seek
-             is already pending. The event belongs to the newly selected
-             unit, never to the previously selected unit. */
+          /* DATAO in ADT interrupts the previous seek. Cancel its
+             event before replacing the selected unit and address. */
           sim_cancel(uptr);
           dsk_addr = (*data & RMASK);
           uptr = &dsk_unit[(dsk_addr >> 16) & 03];
@@ -375,7 +369,13 @@ dsk_svc (UNIT *uptr)
    /* If at ADT then seek to correct cylinder */
    if (dsk_octflp == ADT) {
        if ((uptr->flags & UNIT_ATT) == 0) {
+           /* Address error in ADT sets ADE and FER, not RDY
+              (H-270, pp. 3-11, 3-26). No sector can be found.
+              Remain in ADT until another legal DATAO. */
            dsk_status |= ADE|FER;
+           if (dsk_cmd & EFE)
+               set_interrupt(DSK_DEVNUM, dsk_cmd);
+           return SCPE_OK;
        } else {
            cyl = (dsk_addr >> 6) & 077;
            if (cyl != uptr->CUR_CYL) {
