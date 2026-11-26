@@ -124,6 +124,7 @@
 
 uint64          dsk_buf[DSK_WDS];
 uint8           dsk_octflp;
+uint8           dsk_address_lost; /* Detached during SNA, before ATP. */
 uint32          dsk_status;
 uint32          dsk_cmd;
 uint32          dsk_addr;
@@ -246,6 +247,7 @@ dsk_devio(uint32 dev, uint64 *data) {
           /* DATAO in ADT interrupts the previous seek. Cancel its
              event before replacing the selected unit and address. */
           sim_cancel(uptr);
+          dsk_address_lost = 0;
           dsk_addr = (*data & RMASK);
           uptr = &dsk_unit[(dsk_addr >> 16) & 03];
           clr_interrupt(dev);
@@ -400,6 +402,16 @@ dsk_svc (UNIT *uptr)
    if (dsk_octflp == SNA) {
        sim_debug(DEBUG_DETAIL, dptr, "DSK %d Sna\n", ctlr);
        dsk_octflp = ADT;
+       /* The internal SNA delay still completes after host media removal.
+          Do not continue the old acquisition on an immediately reattached
+          file. ATP terminates it in ADT, with the address error latched. */
+       if (dsk_address_lost) {
+           dsk_address_lost = 0;
+           dsk_status |= ADE|FER;
+           if (dsk_cmd & EFE)
+               set_interrupt(DSK_DEVNUM, dsk_cmd);
+           return SCPE_OK;
+       }
        if (uptr->flags & UNIT_WPRT)
            dsk_status |= WLE|FER;
    }
@@ -463,6 +475,7 @@ dsk_reset(DEVICE * dptr)
          uptr++;
     }
     dsk_octflp = IDS;
+    dsk_address_lost = 0;
     return SCPE_OK;
 }
 
@@ -491,11 +504,32 @@ dsk_attach (UNIT *uptr, CONST char *cptr)
 t_stat
 dsk_detach (UNIT *uptr)
 {
-    if (!(uptr->flags & UNIT_ATT))                          /* attached? */
+    t_stat r;
+    int selected;
+
+    if (!(uptr->flags & UNIT_ATT))
         return SCPE_OK;
-    if (sim_is_active (uptr))                              /* unit active? */
-        sim_cancel (uptr);                                  /* cancel operation */
-    return detach_unit (uptr);
+    selected = (uptr == &dsk_unit[(dsk_addr >> 16) & 03]);
+    r = detach_unit (uptr);
+    if (uptr->flags & UNIT_ATT)
+        return r;
+
+    /* H-270 pp. 3-25/26: loss of OPERABLE sets FER; an address
+       error in ADT also sets ADE.  During SNA the internal ATP
+       must still occur (Fig. 3-1).  Cancel the seek, not ATP. */
+    if (selected && dsk_octflp == SNA) {
+        dsk_address_lost = 1;
+        dsk_status |= FER;
+        if (!sim_is_active(uptr))
+            sim_activate(uptr, 100);
+    } else {
+        sim_cancel(uptr);
+        if (selected && dsk_octflp == ADT)
+            dsk_status |= ADE|FER;
+    }
+    if (selected && (dsk_octflp & (SNA|ADT)) && (dsk_cmd & EFE))
+        set_interrupt(DSK_DEVNUM, dsk_cmd);
+    return r;
 }
 
 t_stat
