@@ -206,8 +206,16 @@ dsk_devio(uint32 dev, uint64 *data) {
           clr_interrupt(dev);
           if (*data & SCL)
               dsk_status &= ~(ADE|CME|DCE|DRL|FER|PER|RCE|SECT_END);
+          /* CLEAR during address acquisition cancels the selected seek.
+             No sector has started, so there is nothing to drain. Do not
+             leave the old unit's event running against a new address. */
+          if ((*data & CLR) && (dsk_octflp & (SNA|ADT|DFR))) {
+              sim_cancel(uptr);
+              uptr->DATAPTR = 0;
+              dsk_octflp = IDS;
+              dsk_cmd = *data & ~(CMD|END|CLR|SCL);
           /* If disk controller is busy */
-          if (dsk_octflp & (ALS|CMS|SCS|SCE)) {
+          } else if (dsk_octflp & (ALS|CMS|SCS|SCE)) {
               /* Only update IRQ flags and stop flags */
               dsk_cmd &= END|CLR|CMD;
               dsk_cmd |= *data & ~(CMD|SCL);
@@ -240,14 +248,15 @@ dsk_devio(uint32 dev, uint64 *data) {
           if (*data & 01000000LL)
               *data &= ~07LL;
 
+          /* DATAO restarts address acquisition, including when a seek
+             is already pending. The event belongs to the newly selected
+             unit, never to the previously selected unit. */
+          sim_cancel(uptr);
           dsk_addr = (*data & RMASK);
           uptr = &dsk_unit[(dsk_addr >> 16) & 03];
-          /* If we are idle, start controller */
-          if (dsk_octflp == IDS) {
-              sim_activate(uptr, 100);
-              clr_interrupt(dev);
-          }
+          clr_interrupt(dev);
           dsk_octflp = SNA;
+          sim_activate(uptr, 100);
           break;
     }
     return SCPE_OK;
