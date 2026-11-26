@@ -337,8 +337,6 @@ t_stat rc_devio(uint32 dev, uint64 *data) {
          }
          uptr->UFLAGS =  tmp | ((*data & WRITE) != 0) | (ctlr << 1);
          uptr->DATAPTR = -1;    /* Set no data */
-         if ((*data & WRITE) != 0)
-            (void)df10_read(df10);
          sim_debug(DEBUG_DETAIL, dptr, "HK %d cyl %o\n", ctlr, uptr->UFLAGS);
          sim_activate(uptr, 100);
         break;
@@ -402,8 +400,17 @@ t_stat rc_svc (UNIT *uptr)
          df10->status |= SCRCHCMP;
     }
     if (wr) {
-        rc_buf[ctlr][uptr->DATAPTR] = df10->buf;
+        /* Fetch a control word before requesting data, so an empty
+         * channel list cannot be mistaken for a valid final word.
+         * df10_read may load the last data word and return zero when
+         * it encounters the terminating control word. Consume that
+         * word before completing the sector, not on a later event. */
+        if (df10->wcr == 0 && !df10_fetch(df10))
+            return SCPE_OK;
         r = df10_read(df10);
+        if (df10->status & NXM_ERR)
+            return SCPE_OK;
+        rc_buf[ctlr][uptr->DATAPTR] = df10->buf;
     } else {
         df10->buf = rc_buf[ctlr][uptr->DATAPTR];
         r = df10_write(df10);
