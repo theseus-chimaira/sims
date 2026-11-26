@@ -124,7 +124,7 @@
 
 uint64          dsk_buf[DSK_WDS];
 uint8           dsk_octflp;
-uint8           dsk_address_lost; /* Detached during SNA, before ATP. */
+uint8           dsk_media_lost; /* Selected medium lost; cleared by new DATAO. */
 uint32          dsk_status;
 uint32          dsk_cmd;
 uint32          dsk_addr;
@@ -219,6 +219,11 @@ dsk_devio(uint32 dev, uint64 *data) {
           }
           if (dsk_cmd & CLR)
               dsk_cmd |= END;
+          /* H-270 p. 3-13: READ END produces ESP1 internally even
+             when the disk no longer supplies data clocks. */
+          if (dsk_media_lost && dsk_octflp == SCS &&
+              (dsk_cmd & CMD) == RD_CMD && (dsk_cmd & END))
+              sim_activate(uptr, 100);
           if ((dsk_cmd & EIS) != 0 && dsk_octflp == IDS)
               set_interrupt(dev, dsk_cmd);
           if ((dsk_cmd & EFE) != 0 && (dsk_status & (FER|PER|WLE|RCE|DRL)) != 0)
@@ -247,7 +252,7 @@ dsk_devio(uint32 dev, uint64 *data) {
           /* DATAO in ADT interrupts the previous seek. Cancel its
              event before replacing the selected unit and address. */
           sim_cancel(uptr);
-          dsk_address_lost = 0;
+          dsk_media_lost = 0;
           dsk_addr = (*data & RMASK);
           uptr = &dsk_unit[(dsk_addr >> 16) & 03];
           clr_interrupt(dev);
@@ -273,7 +278,8 @@ dsk_svc (UNIT *uptr)
 
    /* Check if we need to seek */
    if (dsk_octflp == SCE) {
-       if ((dsk_cmd & CMD) == WR_CMD && (uptr->flags & UNIT_WPRT) == 0) {
+       if (!dsk_media_lost && (dsk_cmd & CMD) == WR_CMD &&
+           (uptr->flags & UNIT_WPRT) == 0) {
            /* Write the block */
            int da;
            for (; uptr->DATAPTR < DSK_WDS; uptr->DATAPTR++)
@@ -304,6 +310,12 @@ dsk_svc (UNIT *uptr)
 
    /* Do transfer */
    if (dsk_octflp == SCS) {
+       /* A vanished medium supplies neither data nor sector clocks.
+          Only READ can generate ESP1 from END without those clocks.
+          In particular do not commit a partial WRITE to a new file. */
+       if (dsk_media_lost &&
+           !((dsk_cmd & CMD) == RD_CMD && (dsk_cmd & END)))
+           return SCPE_OK;
        if (dsk_cmd & END) {
            dsk_octflp = SCE;
        } else if ((dsk_status & DRL) == 0) {
@@ -333,7 +345,9 @@ dsk_svc (UNIT *uptr)
 
    if (dsk_octflp == CMS) {
        sim_debug(DEBUG_DETAIL, dptr, "DSK %d CMS\n", ctlr);
-       if (dsk_cmd & RD_CMD) {
+       if (dsk_media_lost) {
+           /* NDP1 is internal; advance without reading host media. */
+       } else if (dsk_cmd & RD_CMD) {
            /* Read the block */
            int da;
            cyl = (dsk_addr >> 6) & 01777;
@@ -363,6 +377,8 @@ dsk_svc (UNIT *uptr)
           dsk_octflp = ALS;
        } else {
           dsk_octflp = ADT;
+          if (dsk_media_lost)
+              return SCPE_OK;
        }
        sim_activate(uptr, 100);
        return SCPE_OK;
@@ -370,7 +386,7 @@ dsk_svc (UNIT *uptr)
 
    /* If at ADT then seek to correct cylinder */
    if (dsk_octflp == ADT) {
-       if ((uptr->flags & UNIT_ATT) == 0) {
+       if (dsk_media_lost || (uptr->flags & UNIT_ATT) == 0) {
            /* Address error in ADT sets ADE and FER, not RDY
               (H-270, pp. 3-11, 3-26). No sector can be found.
               Remain in ADT until another legal DATAO. */
@@ -405,8 +421,7 @@ dsk_svc (UNIT *uptr)
        /* The internal SNA delay still completes after host media removal.
           Do not continue the old acquisition on an immediately reattached
           file. ATP terminates it in ADT, with the address error latched. */
-       if (dsk_address_lost) {
-           dsk_address_lost = 0;
+       if (dsk_media_lost) {
            dsk_status |= ADE|FER;
            if (dsk_cmd & EFE)
                set_interrupt(DSK_DEVNUM, dsk_cmd);
@@ -475,7 +490,7 @@ dsk_reset(DEVICE * dptr)
          uptr++;
     }
     dsk_octflp = IDS;
-    dsk_address_lost = 0;
+    dsk_media_lost = 0;
     return SCPE_OK;
 }
 
@@ -514,20 +529,30 @@ dsk_detach (UNIT *uptr)
     if (uptr->flags & UNIT_ATT)
         return r;
 
-    /* H-270 pp. 3-25/26: loss of OPERABLE sets FER; an address
-       error in ADT also sets ADE.  During SNA the internal ATP
-       must still occur (Fig. 3-1).  Cancel the seek, not ATP. */
-    if (selected && dsk_octflp == SNA) {
-        dsk_address_lost = 1;
-        dsk_status |= FER;
+    if (!selected) {
+        sim_cancel(uptr);
+        return r;
+    }
+
+    /* H-270 pp. 3-25/26: loss of OPERABLE sets FER.  Host detach
+       also represents an aborted address acquisition in ADT.
+       Internal ATP/ALP/CSP/NDP1/ESP2 delays still run (Fig. 3-1);
+       no new data or sector clocks may come from a removed file.
+       Keep the acquisition lost even if the file is reattached. */
+    dsk_media_lost = 1;
+    dsk_status |= FER;
+    if (dsk_octflp == ADT)
+        dsk_status |= ADE;
+    if (dsk_octflp & (SNA|DFR|ALS|CMS|SCE)) {
         if (!sim_is_active(uptr))
             sim_activate(uptr, 100);
+    } else if (dsk_octflp == SCS && (dsk_cmd & CMD) == RD_CMD &&
+               (dsk_cmd & END)) {
+        sim_activate(uptr, 100);
     } else {
         sim_cancel(uptr);
-        if (selected && dsk_octflp == ADT)
-            dsk_status |= ADE|FER;
     }
-    if (selected && (dsk_octflp & (SNA|ADT)) && (dsk_cmd & EFE))
+    if (dsk_cmd & EFE)
         set_interrupt(DSK_DEVNUM, dsk_cmd);
     return r;
 }
