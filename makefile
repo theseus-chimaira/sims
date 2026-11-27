@@ -606,8 +606,15 @@ ifeq (${WIN32},)  #*nix Environments (&& cygwin)
       LIBEXT = $(LIBEXTSAVE)
     endif
   endif
-  # Find PCRE RegEx library.
-  ifneq (,$(call find_include,pcre))
+  # Prefer PCRE2, retaining PCRE1 support for older hosts.
+  ifneq (,$(and $(call find_include,pcre2),$(call find_lib,pcre2-8)))
+    OS_CCDEFS += -DHAVE_PCRE2_H
+    OS_LDFLAGS += -lpcre2-8
+    $(info using libpcre2-8: $(call find_lib,pcre2-8) $(call find_include,pcre2))
+    ifeq ($(LD_SEARCH_NEEDED),$(call need_search,pcre2-8))
+      OS_LDFLAGS += -L$(dir $(call find_lib,pcre2-8))
+    endif
+  else ifneq (,$(call find_include,pcre))
     ifneq (,$(call find_lib,pcre))
       OS_CCDEFS += -DHAVE_PCRE_H
       OS_LDFLAGS += -lpcre
