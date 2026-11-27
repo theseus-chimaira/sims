@@ -244,7 +244,7 @@ sim_load(FILE * fileref, CONST char *cptr, CONST char *fnam, int flag)
                 parse_sym(p, addr, &cpu_unit, &wd, SWMASK('M'));
             }
             /* `addr` is half-word or full-word address with BCD/OCT address! */
-            if (addr < 014000)
+            if (addr < 014000) {
                 if (addr < 010000) { /* for half-word data */
                     dlen = addr >> 1; /* `dlen` is full-word address! */
                     if (addr & 1) {
@@ -256,6 +256,7 @@ sim_load(FILE * fileref, CONST char *cptr, CONST char *fnam, int flag)
                     }
                 } else /* for full-word data */
                     M[addr & 03777] = wd & 0777777;
+            }
 
             /* ignore line content longer than 80 characters... */
             while (strchr((char *)buf, '\n') == 0) { /* loop until newline */ 
