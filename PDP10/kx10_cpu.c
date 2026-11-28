@@ -6488,7 +6488,8 @@ unasign:
 #else
                   if (SC) {
 #endif
-                      int  bpw, left, newb, adjw, adjb;
+                      int  bpw, left, adjb;
+                      t_int64 newb, adjw;
 
                       f = 0;
 #if KL
@@ -6507,11 +6508,12 @@ unasign:
                           break;
                       }
                       BR = get_reg(AC);        /* Grab amount to move */
-                      /* Make BR into native integer */
-                      if (BR & RSIGN)
-                          adjw = -((int)(CM(BR) + 1) & RMASK);
+                      /* ADJBP consumes the complete signed 36-bit AC.
+                         Only the final local word address is 18 bits. */
+                      if (BR & SMASK)
+                          adjw = -(t_int64)((CM(BR) + 1) & FMASK);
                       else
-                          adjw = (int)(BR & RMASK);
+                          adjw = (t_int64)(BR & FMASK);
                       newb = adjw + left;      /* Adjust to word boundry */
                       adjw = newb / bpw;          /* Number of words to move */
                       adjb = (newb >= 0)? newb % bpw: -((-newb) % bpw);
