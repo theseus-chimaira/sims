@@ -49,3 +49,11 @@ ipch/
 Visual Studio Projects/*
 
 
+
+# Additional generated build/test output (v1)
+__pycache__/
+*.pyc
+
+# Generated IBM 7010 diagnostic output
+/I7000/tests/i7010/diag.lst
+/I7000/tests/i7010/st02.out
