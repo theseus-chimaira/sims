@@ -8175,10 +8175,19 @@ mul_done:
                   break;              /* Done */
               }
 #else
-              if (AR == SMASK && BR == 1) {
-                  MQ = 0;
+              /* Type 166 IDIV negates AR, transfers it to MQ, then
+                 shifts MQ left (DST0--DST10B). The sign-only minimum
+                 loses its magnitude bit in this setup. Match the AAP
+                 pulse model, including its explicit MIN / -1 overflow
+                 policy; do not bypass the ordinary destination stores
+                 for a successful zero quotient and remainder. */
+              if (AR == SMASK) {
+                  if (BR == 1 && flag1) {
+                      FLAGS |= OVR|NODIV|TRP1;
+                      check_apr_irq();
+                      break;
+                  }
                   AR = 0;
-                  break;              /* Done */
               }
 #endif
 
