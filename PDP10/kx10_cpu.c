@@ -8338,7 +8338,13 @@ mul_done:
 
                /* Shift */
     case 0240: /* ASH */  /* FAC|SAC */
+#if PDP6
               SC = ((AB & RSIGN) ? (0377 ^ AB) + 1 : AB) & 0377;
+#else
+              /* Signed nine-bit count: EA sign and low eight bits.
+                 A negative sign with zero low bits means -256. */
+              SC = (AB & RSIGN) ? 0400 - (AB & 0377) : (AB & 0377);
+#endif
               if (SC == 0)
                   break;
               AR = BR;
@@ -8374,7 +8380,13 @@ mul_done:
               break;
 
     case 0242: /* LSH */ /* FAC|SAC */
+#if PDP6
               SC = ((AB & RSIGN) ? (0377 ^ AB) + 1 : AB) & 0377;
+#else
+              /* Signed nine-bit count: EA sign and low eight bits.
+                 A negative sign with zero low bits means -256. */
+              SC = (AB & RSIGN) ? 0400 - (AB & 0377) : (AB & 0377);
+#endif
               if (SC != 0) {
                  if (SC > 36){
                      BR = 0;
@@ -8408,7 +8420,13 @@ mul_done:
     case 0244: /* ASHC */ /* FAC|SAC|SAC2|FAC2 */
               AR = BR;
               MQ = get_reg(AC + 1);
+#if PDP6
               SC = ((AB & RSIGN) ? (0377 ^ AB) + 1 : AB) & 0377;
+#else
+              /* Signed nine-bit count: EA sign and low eight bits.
+                 A negative sign with zero low bits means -256. */
+              SC = (AB & RSIGN) ? 0400 - (AB & 0377) : (AB & 0377);
+#endif
               if (SC == 0)
                   break;
               if (SC > 70)
@@ -8481,7 +8499,13 @@ mul_done:
     case 0246: /* LSHC */ /* FAC|SAC|SAC2|FAC2 */
               AR = BR;
               MQ = get_reg(AC + 1);
+#if PDP6
               SC = ((AB & RSIGN) ? (0377 ^ AB) + 1 : AB) & 0377;
+#else
+              /* Signed nine-bit count: EA sign and low eight bits.
+                 A negative sign with zero low bits means -256. */
+              SC = (AB & RSIGN) ? 0400 - (AB & 0377) : (AB & 0377);
+#endif
               if (SC == 0)
                   break;
               if (SC > 71) {
