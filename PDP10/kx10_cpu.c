@@ -9555,17 +9555,20 @@ jrstf:
                      AR = MB;
                      break;
               }
-              flag1 = flag3 = 0;
-              if ((CCM(AR) + (BR & CMASK) + 1) & SMASK) {
-                  FLAGS |= CRY1;
-                  flag1 = 1;
-              }
+              flag1 = ((CCM(AR) + (BR & CMASK) + 1) & SMASK) != 0;
               AR = CM(AR) + BR + 1;
-              if (AR & C1) {
-                  if (!pi_cycle)
-                      FLAGS |= CRY0;
-                  flag3 = 1;
-              }
+              flag3 = (AR & C1) != 0;
+#if PDP6
+              /* PDP-6 subtraction complements the minuend, adds,
+                 then complements the result. Its carry flags are
+                 the inverse of the PDP-10's (10TO6.TED). */
+              flag1 = !flag1;
+              flag3 = !flag3;
+#endif
+              if (flag1)
+                  FLAGS |= CRY1;
+              if (flag3 && !pi_cycle)
+                  FLAGS |= CRY0;
               if (flag1 != flag3) {
                   if (!pi_cycle) {
                       FLAGS |= OVR|TRP1;
