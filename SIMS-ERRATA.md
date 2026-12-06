@@ -10,6 +10,98 @@ This document records the PDP-6 simulator discrepancies that were found while
 bringing up DAIMOS.  The fixes belong in the simulator: guest software should
 not carry compatibility code for incorrect device semantics.
 
+## Type 166 rounded floating ADD/SUB long results (v63)
+
+File: `PDP10/kx10_cpu.c`.
+
+The physical Type 166 rounded ADD/SUB implementation already produced MQ
+in its hardware register layout. The generic floating exit path shifted
+that result left again, dropping its most significant fraction bit.
+Bypass generic MQ packing along with exponent packing. The physical
+NRT2 shifts also used FMASK, allowing a displaced fraction bit to overwrite
+the redundant sign bit. Use CMASK and insert AR0 explicitly as in the
+documented AR_SH_LT/MQ_SH_LT paths. Finally, the FAT alignment path must
+discard the smaller operand when the exponent gap exceeds 63; otherwise
+its sign-extension residue survives in MQ.
+
+The new pdp10-testkit `test-pdp6-long-fp-v61.py --rounded-sweep` checks
+88 rounded long ADD/SUB cases (11 gaps, all four sign combinations,
+two instructions) on identical AAP and SIMH DXRs. The independent signed
+fixed-point reference predicts both physical words and the flags. The
+installed baseline agreed in only 32 cases; the corrected private v63
+build passes 88/88 paired executions and 264/264 oracle assertions per
+backend. Eight initial vectors per opcode, two AC+1 seeds, confirm
+FADRL/FSBRL 16/16 each. Scalar result words in the rounded sweep were
+already identical; no new CPU-wide regression is claimed. The build's
+register sanity checks pass. Production SIMH is not replaced.
+
+The first MQ-packing-only experiment was rejected because it exposed the
+incorrect physical shift mask. The second corrected the mask but left
+12 large-gap discrepancies. The final v63 candidate fixes these without
+guest or compiler workarounds. The separate long divide discrepancies
+(12/128 initial paired cases) are corrected by v64 below.
+See pdp10-gcc/TODO.md, Task F1 progress, for exact evidence locations.
+
+## Type 166 floating division, all eight forms (v64)
+
+File: `PDP10/kx10_cpu.c`.
+
+The two old PDP6 floating division paths implemented inconsistent
+negative normalization, rounding, remainder and divide-failure behavior.
+All eight forms now share a single Type 166 FDT/DST/EMNF arithmetic path.
+Compute the exact finite quotient and signed remainder, normalize the
+physical AR/MQ pair and perform the documented single rounding return.
+Divide failure preserves the destination and raises overflow. AC+1 is
+output only for the long forms. The separate later-CPU implementation
+and instruction-specific store dispatch are retained.
+
+The pdp10-testkit `test-pdp6-fdv-v64.py` independently computes the
+quotient/remainder and models the normalization in a signed fixed-point
+integer. The original v63 SIMH failed 136 of 1232 operand/form cases;
+v64 and AAP both pass 1232/1232. The additional `--address-sweep` passes
+640/640 per emulator (five EA classes, two AC+1 seeds). All 7488
+physical result/flag checks per backend pass; linked images agree.
+The v61 initial long-result and rounded ADD/SUB matrices pass 128/128
+and 88/88 paired cases; the integer IDIV v49 fixture passes 150/150.
+KA10, KI10, KL10 and KS10 preprocessed source comparisons are identical
+after normalizing the source filename. Register sanity checks pass.
+No new full CPU regression or exhaustive raw-operand claim.
+
+Private candidate: HOME/tmp/pdp6-simh-fdv-v64.xGbn9GJ9/pdp6-v64.
+Production unchanged. F1b closed within the tested domain; F1c remains
+open for broader representation research. See pdp10-gcc/TODO.md v64.
+
+## Type 166 common normalization and supporting shifts (v65-v67)
+
+File: `PDP10/kx10_cpu.c`.
+
+The v63 rounded ADD/SUB path, generic unrounded path and v64 divide
+normalizer were still distinct. All PDP6 ADD/SUB/MUL/DIV forms now use
+one physical EMNF normalization routine. Preserve FMT residual E
+sign-extension bits, FAT large-gap discard, FDT signed remainder,
+NRT0.1 low-only zero test, FP HALF stop and single rounding return.
+The original generic post-processing is bypassed for these forms.
+Independent signed fixed-point oracles: 6192 FAM cases pass on AAP
+and v65 (134 failures on v64); 1920 address/seed and 1232 FDV cases
+pass on v66. See pdp10-testkit test-pdp6-fam-v65.py and the v64 FDV
+fixture. No host floating arithmetic or guest workaround.
+
+FSC must retain a scaled exponent-only zero word. ASH/ASHC/LSH/LSHC
+previously decoded -256 as zero. ASH and ASHC must compare all lost
+bits with the original sign, avoid oversized host shifts, and flag
+negative left shifts beyond the complete payload width. v66 corrected
+98 of 105 supporting failures; v67 fixes the seven remaining negative
+all-one overshift flag cases. The independent support oracle passes
+768/768 on AAP and v67; the original long matrix and FDV address
+sweep also pass 128/128 and 640/640. Final register sanity checks pass.
+KA10/KI10/KL10/KS10 preprocessed source identical to original 264563e
+(after normalizing the source filename). This is source isolation,
+not a fresh later-CPU runtime sweep. No physical hardware test.
+
+Private v67: HOME/tmp/pdp6-simh-fp-v67.XGDMKoEs/pdp6-v67.
+Production unchanged. Detailed characterization and arithmetic
+feasibility: pdp10-doc/TOOLCHAIN/GCC-PDP6-NATIVE-DF-REPRESENTATION-20261204-V70.MD.
+
 ## Type 551 DECtape / Type 136: first block-number search (v1524)
 
 File: `PDP10/pdp6_dtc.c`.

@@ -4450,6 +4450,61 @@ int nlzero(uint64 w) {
     return n;
 }
 
+#if PDP6
+/* Type 166 floating arithmetic uses the physical AR/MQ registers.
+ * The common EMNF path is shared by FAT, FMT and FDT; the other CPUs
+ * use a different floating continuation and normalization convention.
+ */
+static t_int64 pdp6_fp_fraction(uint64 w)
+{
+    return (t_int64)(w & MMASK) - ((w & SMASK) ? (t_int64)MMASK + 1 : 0);
+}
+
+/* DEC F-67 vol. 2, 6-7: MQ0 is redundant, not a fraction bit. */
+static void pdp6_fp_right(void)
+{
+    uint64 old_ar = AR;
+    AR = (AR >> 1) | (AR & SMASK);
+    MQ = ((MQ & CMASK) >> 1) | (old_ar & SMASK) | ((old_ar & 1) << 34);
+}
+
+/* Enter at NRT0.1, with the exponent before sign-dependent packing.
+ * NRT3 checks overflow before NRT5; rounding retains MQ and repeats
+ * NRT0 exactly once. A low-only result may bypass normalization.
+ */
+static void pdp6_fp_normalize(int exp, int round)
+{
+    uint64 sign;
+    int rounded = 0;
+
+    for (;;) {
+        if (AR == 0 && !(MQ & BIT1))
+            return;
+        while ((AR & MMASK) != BIT9 &&
+               ((AR & BIT9) != 0) == ((AR & SMASK) != 0)) {
+            sign = AR & SMASK;
+            AR = ((AR << 1) & CMASK) | sign | ((MQ & BIT1) >> 34);
+            MQ = ((MQ << 1) & CMASK) | sign;
+            --exp;
+        }
+        if ((exp < 0 || exp > 0377) && !pi_cycle) {
+            FLAGS |= OVR;
+            check_apr_irq();
+        }
+        if (round && !rounded && (MQ & BIT1)) {
+            AR = (AR + 1) & FMASK;
+            rounded = 1;
+            pdp6_fp_right();
+            ++exp;
+            continue;
+        }
+        AR = (AR & (SMASK | MMASK)) |
+             ((uint64)(((AR & SMASK) ? 0377 - exp : exp) & 0377) << 27);
+        return;
+    }
+}
+#endif
+
 t_stat sim_instr (void)
 {
 t_stat reason;
@@ -6816,8 +6871,7 @@ ld_exe:
               }
               if (flag1) {
                  SC ^= 0377;
-              } else if (AR == 0)
-                 SC = 0;
+              }
               AR &= SMASK|MMASK;
               AR |= ((uint64)((SC) & 0377)) << 27;
               set_reg(AC, AR);
@@ -6907,6 +6961,34 @@ ufa:
               }
 
 fadd:
+#if PDP6
+              {
+                  /* FAT: choose the larger exponent, align the
+                   * smaller signed fraction, add, then NRT0. */
+                  int e = GET_EXPO(AR), fexp = GET_EXPO(BR), gap;
+                  uint64 large;
+
+                  if (e < fexp) {
+                      AD = AR;
+                      AR = BR;
+                      BR = AD;
+                      e = fexp;
+                  }
+                  gap = e - GET_EXPO(BR);
+                  large = (uint64)pdp6_fp_fraction(AR) & FMASK;
+                  AR = (uint64)pdp6_fp_fraction(BR) & FMASK;
+                  MQ = 0;
+                  /* FAT4/FAT6 discard beyond 63, not sign-fill. */
+                  if (gap > 63)
+                      AR = 0;
+                  else
+                      while (gap-- > 0)
+                          pdp6_fp_right();
+                  AR = (AR + large) & FMASK;
+                  pdp6_fp_right();
+                  pdp6_fp_normalize(e + 1, IR & 04);
+              }
+#else
               flag3 = 0;
               SC = ((BR >> 27) & 0777);
               if ((BR & SMASK) == (AR & SMASK)) {
@@ -6932,98 +7014,6 @@ fadd:
 
               /* Get exponent */
               SC = GET_EXPO(AR);
-#if PDP6
-              if (IR & 04) {
-                  /* Type 166 rounded add/subtract, DEC FDAS and EMNF.
-                   * The real adder aligns a 36-bit AR and 36-bit MQ,
-                   * then normalizes the same registers.  The generic
-                   * extended-precision path below cannot reproduce the
-                   * NRT5 -> NRT5A -> NRT0 repeat after rounding: its
-                   * low fraction bits have not undergone the physical
-                   * AR/MQ shifts.  Use the actual 166 register widths.
-                   */
-                  t_uint64 hw_ar, hw_mq, hw_mb, old_ar, old_mq;
-                  int hw_sc, shift_count, nrf3, do_round;
-
-                  hw_sc = SC;
-                  hw_ar = (BR & MANT) |
-                          ((BR & SMASK) ? (FMASK & ~MANT) : 0);
-                  hw_mb = (AR & MANT) |
-                          ((AR & SMASK) ? (FMASK & ~MANT) : 0);
-                  hw_mq = 0;
-                  shift_count = (SCAD & 0400) ? 01000 - SCAD : 0;
-                  while (shift_count-- > 0) {
-                      old_ar = hw_ar;
-                      hw_ar = (old_ar >> 1) | (old_ar & SMASK);
-                      /* MQ0 does not shift into MQ1: see DEC 6-7. */
-                      hw_mq = ((hw_mq >> 1) & 0177777777777LL) |
-                              (old_ar & SMASK) |
-                              ((old_ar & 1) << 34);
-                  }
-                  hw_ar = (hw_ar + hw_mb) & FMASK;
-                  nrf3 = 0;
-
-                  /* EMNF NRT0: right shift and increment SC. */
-                  for (;;) {
-                      old_ar = hw_ar;
-                      hw_sc = (hw_sc + 1) & 0777;
-                      hw_ar = (old_ar >> 1) | (old_ar & SMASK);
-                      hw_mq = ((hw_mq >> 1) & 0177777777777LL) |
-                              (old_ar & SMASK) |
-                              ((old_ar & 1) << 34);
-                      if (hw_ar == 0 && (hw_mq & BIT1) == 0) {
-                          hw_sc = 0;
-                          break;
-                      }
-
-                      /* NRT1 and NRT2: complement SC, then shift
-                       * left until AR9 differs from AR0 or AR=FP HALF.
-                       * MQ1 feeds AR35 on each NRT2 shift.
-                       */
-                      hw_sc = (~hw_sc) & 0777;
-                      while (!(((hw_ar & (BIT9 - 1)) == 0 &&
-                                (hw_ar & BIT9) != 0) ||
-                               (((hw_ar & BIT9) != 0) !=
-                                ((hw_ar & SMASK) != 0)))) {
-                          old_ar = hw_ar;
-                          old_mq = hw_mq;
-                          hw_sc = (hw_sc + 1) & 0777;
-                          hw_ar = ((old_ar << 1) & (FMASK & ~1)) |
-                                  (old_ar & SMASK) |
-                                  ((old_mq & BIT1) >> 34);
-                          hw_mq = ((old_mq << 1) & (FMASK & ~1)) |
-                                  (old_ar & SMASK);
-                      }
-
-                      /* NRT3: once only, round when MQ1 is set.
-                       * NRT5 increments AR; NRT5A sets NRF3 and
-                       * returns to NRT0, disabling further rounding.
-                       */
-                      if ((hw_sc & 0400) == 0 && !pi_cycle) {
-                          FLAGS |= OVR | FLTOVR | TRP1;
-                          check_apr_irq();
-                      }
-                      do_round = ((hw_mq & BIT1) != 0 && !nrf3);
-                      if ((hw_ar & SMASK) == 0 || do_round)
-                          hw_sc = (~hw_sc) & 0777;
-                      if (do_round) {
-                          hw_ar = (hw_ar + 1) & FMASK;
-                          nrf3 = 1;
-                          continue;
-                      }
-                      hw_ar = (hw_ar & (SMASK | MANT)) |
-                              ((t_uint64)(hw_sc & 0377) << 27);
-                      break;
-                  }
-                  AR = hw_ar;
-                  MQ = hw_mq;
-                  SC = hw_sc;
-                  flag1 = (AR & SMASK) != 0;
-                  /* NRT4 has inserted SC1-8 into AR already. The
-                   * generic floating path must not encode it again. */
-                  goto pdp6_fadd_packed;
-              }
-#endif
 #if KL | KS
               SC |= (SC & 0400) ? 0777000 : 0;   /* Extend sign */
 #endif
@@ -7180,9 +7170,6 @@ fnormx:
               AR &= SMASK|MMASK;
               AR |= ((uint64)(SCAD & 0377)) << 27;
 #if PDP6
-pdp6_fadd_packed:
-#endif
-#if PDP6
               /* FADL FADRL FSBL FSBRL FMPL FMPRL */
               if ((IR & 03) == 1) {
                   MQ = ((MQ << 1) & CMASK) | flag3/*| (flag3 << nrf)*/;
@@ -7216,6 +7203,10 @@ pdp6_fadd_packed:
                   set_reg(AC, AR & FMASK);
                   break;
               }
+#endif /* !PDP6 */
+#if PDP6
+pdp6_fp_store:
+#endif
               switch (IR & 07) {
 #if PDP6
               case 5:
@@ -7280,6 +7271,23 @@ pdp6_fadd_packed:
                       break;
               }
 
+#if PDP6
+              {
+                  /* FMT0A/MST5: 27 multiply shifts leave eight
+                   * sign-extension bits of E in the low register.
+                   * Use the exact signed product, including the
+                   * negative sign-only fraction -2^27. */
+                  int exp = GET_EXPO(BR) + GET_EXPO(AR) - 0200;
+                  uint64 product = (uint64)(pdp6_fp_fraction(BR) *
+                                            pdp6_fp_fraction(AR));
+                  MQ = ((product & MMASK) << 8) |
+                       ((product >> 63) ? SMASK : 0) |
+                       ((AR & SMASK) ? 0377 : 0);
+                  AR = (product >> 27) & FMASK;
+                  pdp6_fp_normalize(exp, IR & 04);
+                  goto pdp6_fp_store;
+              }
+#else
               /* Compute exponent */
               SC = (((BR & SMASK) ? 0777 : 0) ^ (BR >> 27)) & 0777;
               SCAD = (((AR & SMASK) ? 0777 : 0) ^ (AR >> 27)) & 0777;
@@ -7322,8 +7330,13 @@ pdp6_fadd_packed:
                   AR |= 0177;
 #endif
               goto fnorm;
+#endif /* !PDP6 */
 
     case 0170:      /* FDV */ /* SAC|FCE|FBR */
+#if PDP6
+    case 0171:      /* FDVL: single-word inputs, physical MQ result */
+    case 0175:      /* FDVRL */
+#endif
     case 0172:      /* FDVM */ /* FCEPSE|FBR */
     case 0173:      /* FDVB */ /* SAC|FCEPSE|FBR */
     case 0174:      /* FDVR */ /* SAC|FBR|FCE */
@@ -7356,6 +7369,52 @@ pdp6_fadd_packed:
                       break;
               }
 
+#if PDP6
+              {
+                  /* Type 166 FDT/DST/EMNF (DEC F-67 vol. 2).
+                   * All eight forms divide a single AC by E. DST
+                   * constructs a quotient scaled by 2^28 and a
+                   * remainder with the dividend's sign. AC+1 is
+                   * output only, not a second dividend word.
+                   * Use exact integer division for the finite DST
+                   * result; never approximate MQ from a host float.
+                   */
+                  uint64 x, y, dividend, q, r;
+                  int exp;
+
+                  exp = (int)((BR >> 27) & 0377);
+                  if (BR & SMASK)
+                      exp = 0377 - exp;
+                  SCAD = (int)((AR >> 27) & 0377);
+                  if (AR & SMASK)
+                      SCAD = 0377 - SCAD;
+                  exp = exp - SCAD + 0201;
+                  x = BR & MMASK;
+                  y = AR & MMASK;
+                  if (BR & SMASK)
+                      x = (MMASK + 1) - x;
+                  if (AR & SMASK)
+                      y = (MMASK + 1) - y;
+                  /* DST11A/DST13: no store at divide failure. */
+                  if (y == 0 || x >= (y << 1)) {
+                      if (!pi_cycle) {
+                          FLAGS |= OVR;
+                          check_apr_irq();
+                      }
+                      break;
+                  }
+                  dividend = x << 28;
+                  q = dividend / y;
+                  r = dividend % y;
+                  AR = (((BR ^ AR) & SMASK) ? (0 - q) : q) & FMASK;
+                  MQ = ((BR & SMASK) ? (0 - r) : r) & FMASK;
+
+                  /* FDT1 then NRT0 precede shared NRT0.1. */
+                  pdp6_fp_right();
+                  pdp6_fp_right();
+                  pdp6_fp_normalize(exp, IR & 04);
+              }
+#else
               flag1 = 0;
               flag3 = 0;
               SC = (int)((((BR & SMASK) ? 0777 : 0) ^ (BR >> 27)) & 0777);
@@ -7448,34 +7507,6 @@ pdp6_fadd_packed:
                       AR <<= 1;
                       SC--;
                   }
-#elif PDP6
-                  /* PDP6 code */
-                  if (flag1) {
-                     AR = ((AR ^ FMASK) + 1) & FMASK;
-                     if ((AR & BIT7) == 0) {
-                         AR >>= 1;
-                     } else {
-                         SC--;
-                     }
-                  } else {
-                     if ((AR & BIT7) != 0) {
-                         AR >>= 1;
-                     } else {
-                         SC--;
-                     }
-                  }
-                  if (IR & 04) {
-                      AR++;
-                  }
-                  AR >>= 1;
-                  while ((((AR << 1) ^ AR) & BIT8) == 0) {
-                      AR <<= 1;
-                      SC--;
-                  }
-                  AR &= MMASK;
-                  if (flag1)  {
-                      AR |= SMASK;
-                  }
 #endif
               } else if (flag1) {
                  AR =  SMASK | BIT9;
@@ -7505,6 +7536,7 @@ pdp6_fadd_packed:
 #endif
               SCAD = SC ^ ((AR & SMASK) ? 0377 : 0);
               AR |= ((uint64)(SCAD & 0377)) << 27;
+#endif /* !PDP6 */
               switch (IR & 07) {
 #if PDP6
               case 5:
@@ -7537,122 +7569,10 @@ pdp6_fadd_packed:
               }
               break;
 
+#if !PDP6
     case 0171:      /* FDVL */ /* SAC|SAC2|FAC2|FCE|FBR */
 #if KS
               goto muuo;
-#elif PDP6
-    case 0175:      /* FDVRL */ /* SAC|SAC2|FAC2||FCE|FBR */
-              if (Mem_read(0, 0, 0, 0))
-                  goto last;
-              AR = MB;
-              MQ = get_reg(AC + 1);
-
-              flag1 = flag3 = 0;
-              MQ = 0;
-              if (BR & SMASK) {
-                  BR = CM(BR);
-                  if (MQ == 0)
-                      BR = BR + 1;
-                  flag1 = 1;
-                  flag3 = 1;
-              }
-              if (AR & SMASK)
-                  flag1 = !flag1;
-              SC = (int)((((BR & SMASK) ? 0777 : 0) ^ (BR >> 27)) & 0777);
-              SC += (int)((((AR & SMASK) ? 0 : 0777) ^ (AR >> 27)) & 0777);
-              SC = (SC + 0201) & 0777;
-              FE = (int)((((BR & SMASK) ? 0777 : 0) ^ (BR >> 27)) & 0777) - 26;
-              SMEAR_SIGN(AR);
-              SMEAR_SIGN(BR);
-              /* FDT1 */
-              MQ = (BR & 1) ? SMASK : 0;
-              BR >>= 1;
-              if (((AR & SMASK) == 0))
-                  AD = (CM(AR) + BR + 1) ;
-              else
-                  AD = (AR + BR) ;
-
-              /* Do actual divide */
-              /* DST14 & DST15 */
-              for (SCAD = 0; SCAD < 29; SCAD++) {
-                   BR = (AD << 1) | ((MQ & SMASK) ? 1 : 0);
-                   BR &= FMASK;
-                   MQ = (MQ << 1);
-                   MQ |= (AD & SMASK) == 0;
-                   MQ &= FMASK;
-                   if (((AR & SMASK) != 0) ^ ((MQ & 1) != 0))
-                       AD = (CM(AR) + BR + 1) ;
-                   else
-                       AD = (AR + BR) ;
-              }
-              /* DST16 */
-              BR = AD | ((MQ & SMASK) ? 1 : 0);
-              BR &= FMASK;
-              MQ = (MQ << 1);
-              MQ |= (AD & SMASK) == 0;
-              MQ &= FMASK;
-              if (((AR & SMASK) != 0) ^ ((MQ & 1) != 0))
-                  AD = (CM(AR) + BR + 1) ;
-              else
-                  AD = (AR + BR) ;
-              if ((AD & C1) != 0)
-                  BR = AD & FMASK;
-              AR = MQ;
-              if (flag3)
-                  BR = ((BR ^ FMASK) + 1) & FMASK;
-              MQ = BR;
-              if (flag1)
-                  AR = ((AR ^ FMASK) + 1) & FMASK;
-
-              /* FDT1 */
-              if (AR != 0) {
-                  MQ = (MQ >> 1) & (CMASK >> 1);
-                  if (AR & 1)
-                      MQ |= BIT1;
-                  AR >>= 1;
-                  if (AR & BIT1)
-                      AR |= SMASK;
-                  /* NRT0 */
-left:
-                  SC++;
-                  MQ = (MQ >> 1) & (CMASK >> 1);
-                  if (AR & 1)
-                     MQ |= BIT1;
-                  AR >>= 1;
-                  if (AR & BIT1)
-                     AR |= SMASK;
-                  while ((((AR >> 1) ^ AR) & BIT9) == 0) {
-                      AR = (AR << 1) & FMASK;
-                      if (MQ & BIT1)
-                         AR |= 1;
-                      MQ = (MQ << 1) & CMASK;
-                      SC--;
-                  }
-                  if (!nrf && IR & 04) {
-                      nrf = 1;
-                      if ((MQ & BIT1) != 0)  {
-                          AR++;
-                          goto left;
-                      }
-                  }
-                  if (AR & SMASK)
-                      MQ |= SMASK;
-                  if (((SC & 0400) != 0) ^ ((SC & 0200) != 0))
-                      fxu_hold_set = 1;
-              } else {
-                 SC = 0;
-              }
-              if (((SC & 0400) != 0) && !pi_cycle) {
-                  FLAGS |= OVR|FLTOVR|TRP1;
-                  if (!fxu_hold_set) {
-                      FLAGS |= FLTUND;
-                  }
-                  check_apr_irq();
-              }
-              SCAD = SC ^ ((AR & SMASK) ? 0377 : 0);
-              AR &= SMASK|MMASK;
-              AR |= ((uint64)(SCAD & 0377)) << 27;
-
 #else
               if (Mem_read(0, 0, 0, 0))
                   goto last;
@@ -7763,6 +7683,7 @@ left:
               set_reg(AC + 1, MQ & FMASK);
               set_reg(AC, AR & FMASK);
               break;
+#endif /* !PDP6 */
 
                    /* FWT */
     case 0200:     /* MOVE */   /* SAC|FCE */
@@ -8338,13 +8259,9 @@ mul_done:
 
                /* Shift */
     case 0240: /* ASH */  /* FAC|SAC */
-#if PDP6
-              SC = ((AB & RSIGN) ? (0377 ^ AB) + 1 : AB) & 0377;
-#else
               /* Signed nine-bit count: EA sign and low eight bits.
                  A negative sign with zero low bits means -256. */
               SC = (AB & RSIGN) ? 0400 - (AB & 0377) : (AB & 0377);
-#endif
               if (SC == 0)
                   break;
               AR = BR;
@@ -8355,6 +8272,16 @@ mul_done:
                  else
                      AR = AD;
               } else {
+#if PDP6
+                 /* Compare lost bits to the original sign, even when
+                  * the entire fraction shifts out. */
+                 if ((((AR ^ AD) & CMASK) >> (SC >= 35 ? 0 : 35 - SC)) ||
+                     (SC > 35 && (AD & SMASK))) {
+                     FLAGS |= OVR;
+                     check_apr_irq();
+                 }
+                 AR = (AR & SMASK) | (SC >= 35 ? 0 : (AR << SC) & CMASK);
+#else
                  if (((AD << SC) & ~CMASK) != ((AR << SC) & ~CMASK)) {
                      FLAGS |= OVR|TRP1;
 #if PDP6 | KA
@@ -8362,6 +8289,7 @@ mul_done:
 #endif
                  }
                  AR = ((AR << SC) & CMASK) | (AR & SMASK);
+#endif
               }
               set_reg(AC, AR);
               break;
@@ -8380,13 +8308,9 @@ mul_done:
               break;
 
     case 0242: /* LSH */ /* FAC|SAC */
-#if PDP6
-              SC = ((AB & RSIGN) ? (0377 ^ AB) + 1 : AB) & 0377;
-#else
               /* Signed nine-bit count: EA sign and low eight bits.
                  A negative sign with zero low bits means -256. */
               SC = (AB & RSIGN) ? 0400 - (AB & 0377) : (AB & 0377);
-#endif
               if (SC != 0) {
                  if (SC > 36){
                      BR = 0;
@@ -8420,15 +8344,19 @@ mul_done:
     case 0244: /* ASHC */ /* FAC|SAC|SAC2|FAC2 */
               AR = BR;
               MQ = get_reg(AC + 1);
-#if PDP6
-              SC = ((AB & RSIGN) ? (0377 ^ AB) + 1 : AB) & 0377;
-#else
               /* Signed nine-bit count: EA sign and low eight bits.
                  A negative sign with zero low bits means -256. */
               SC = (AB & RSIGN) ? 0400 - (AB & 0377) : (AB & 0377);
-#endif
               if (SC == 0)
                   break;
+#if PDP6
+              /* Shifting past all 70 fraction bits introduces zero
+               * into the outgoing sign comparison on negative input. */
+              if (!(AB & RSIGN) && SC > 70 && (AR & SMASK)) {
+                  FLAGS |= OVR;
+                  check_apr_irq();
+              }
+#endif
               if (SC > 70)
                    SC = 70;
               AD = (AR & SMASK) ? FMASK : 0;
@@ -8445,6 +8373,28 @@ mul_done:
                              ((AR >> SC) | (AD << (35 - SC)))) & FMASK;
                  }
               } else {
+#if PDP6
+                 /* SHT checks AR0 versus AR1 on every left shift.
+                  * This is equivalent to checking all discarded bits
+                  * against the original sign, across both limbs. */
+                 {
+                     uint64 high = (AR ^ AD) & CMASK;
+                     uint64 low = (MQ ^ AD) & CMASK;
+                     if (SC >= 35 ? (high || (low >> (70 - SC)))
+                                  : (high >> (35 - SC))) {
+                         FLAGS |= OVR;
+                         check_apr_irq();
+                     }
+                     if (SC >= 35) {
+                         AR = (AD & SMASK) | ((MQ << (SC - 35)) & CMASK);
+                         MQ = AD & SMASK;
+                     } else {
+                         AR = (AD & SMASK) | ((AR << SC) & CMASK) |
+                              (MQ >> (35 - SC));
+                         MQ = (AD & SMASK) | ((MQ << SC) & CMASK);
+                     }
+                 }
+#else
                  if (SC >= 35) {
 #if !PDP6
                       if (((AD << SC) & ~CMASK) != ((AR << SC) & ~CMASK)) {
@@ -8467,6 +8417,7 @@ mul_done:
                              (MQ >> (35 - SC));
                       MQ = (AD & SMASK) | ((MQ << SC) & CMASK);
                  }
+#endif
               }
               set_reg(AC, AR);
               set_reg(AC+1, MQ);
@@ -8499,13 +8450,9 @@ mul_done:
     case 0246: /* LSHC */ /* FAC|SAC|SAC2|FAC2 */
               AR = BR;
               MQ = get_reg(AC + 1);
-#if PDP6
-              SC = ((AB & RSIGN) ? (0377 ^ AB) + 1 : AB) & 0377;
-#else
               /* Signed nine-bit count: EA sign and low eight bits.
                  A negative sign with zero low bits means -256. */
               SC = (AB & RSIGN) ? 0400 - (AB & 0377) : (AB & 0377);
-#endif
               if (SC == 0)
                   break;
               if (SC > 71) {
