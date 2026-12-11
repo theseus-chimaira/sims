@@ -106,7 +106,9 @@ t_stat cty_devio(uint32 dev, uint64 *data) {
          cty_unit[0].STATUS |= (res & (TEL_RDY | TEL_BSY | KEY_TST));
          cty_unit[1].STATUS &= ~((res >> 4) & (KEY_RDY | KEY_BSY));
          cty_unit[1].STATUS |= (res & (KEY_RDY | KEY_BSY));
-         if ((cty_unit[0].STATUS & TEL_RDY) || (cty_unit[1].STATUS & KEY_RDY))
+         /* PIA zero disconnects the request even if READY remains set. */
+         if (cty_unit[0].PIA != 0 &&
+             ((cty_unit[0].STATUS & TEL_RDY) || (cty_unit[1].STATUS & KEY_RDY)))
              set_interrupt(dev, cty_unit[0].PIA);
          else
              clr_interrupt(dev);

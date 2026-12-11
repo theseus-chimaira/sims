@@ -49,6 +49,12 @@
 #define RSCN_ACT 000040         /* Scanner line is active */
 #define XMT_RLS  004000         /* Clear transmitter flag */
 #define XSCN_ACT 004000         /* Transmit scanner active */
+#if PDP6
+/* Internal completion latches, not CONI bits. Reset/stopped without a
+ * scanner hit is not a request. A release acknowledges the hit. */
+#define RSCN_PENDING 010000
+#define XSCN_PENDING 020000
+#endif
 
 #define DATA     0000377
 #define LINE     0000077        /* Line number in Left */
@@ -174,10 +180,17 @@ t_stat dcs_devio(uint32 dev, uint64 *data) {
          uptr->STATUS |= (RPI_CHN|TPI_CHN) & *data;
          if (*data & RST_SCN)
              dcs_rx_scan = 0;
-         if ((*data & (RLS_SCN|RST_SCN)) != 0)
+         if ((*data & (RLS_SCN|RST_SCN)) != 0) {
              uptr->STATUS |= RSCN_ACT;
+#if PDP6
+             uptr->STATUS &= ~RSCN_PENDING;
+#endif
+         }
          if ((*data & (XMT_RLS)) != 0) {
              uptr->STATUS |= XSCN_ACT;
+#if PDP6
+             uptr->STATUS &= ~XSCN_PENDING;
+#endif
              dcs_tx_enable &= ~(1 << dcs_tx_scan);
          }
 
@@ -212,6 +225,7 @@ t_stat dcs_devio(uint32 dev, uint64 *data) {
 #if PDP6
              /* DATAO DCSB releases the receiver scanner. */
              uptr->STATUS |= RSCN_ACT;
+             uptr->STATUS &= ~RSCN_PENDING;
 #else
              uptr->STATUS |= XSCN_ACT;
 #endif
@@ -240,6 +254,9 @@ t_stat dcs_devio(uint32 dev, uint64 *data) {
          }
          if (dev & 4) {
              uptr->STATUS |= RSCN_ACT;
+#if PDP6
+             uptr->STATUS &= ~RSCN_PENDING;
+#endif
              dcs_doscan(uptr);
          }
          sim_debug(DEBUG_DATAIO, &dcs_dev, "DCS %03o DATI %012llo PC=%06o\n",
@@ -250,17 +267,24 @@ t_stat dcs_devio(uint32 dev, uint64 *data) {
 #if PDP6
          *data = (uint64)dcs_rx_scan;
          /* PDP-6 send-buffer readiness: preserve scanner line in bits
-            0..5 and expose a separate bit 6.  This advertises precisely
-            the queue space required by tmxr_putc_ln() for a character
-            (including optional TELNET escaping).  The guest must not
-            issue DATAO until this bit is set. */
-         if ((dcs_send_line >= 0) && (dcs_send_line < dcs_desc.lines)) {
+            0..5 and expose a separate bit 6. A valid disconnected or
+            unconfigured physical line accepts output into the void, as
+            DATAO has always done. It must not hold the guest in a wait.
+            For a connected line, use the same space requirement as
+            tmxr_putc_ln (including optional TELNET escaping). */
+         if ((dcs_send_line >= 0) && (dcs_send_line < DCS_LINES)) {
              TMLN *tx = &dcs_ldsc[dcs_send_line];
-             if (tx->conn && (tx->txbsz - tmxr_tqln(tx) <= 1))
-                 tmxr_poll_tx(&dcs_desc);
-             if (tx->conn && (tx->txbsz - tmxr_tqln(tx) > 1) &&
-                 ((tx->txbps == 0) || (tx->txnexttime <= sim_gtime())))
+             if (dcs_send_line >= dcs_desc.lines || !tx->conn)
                  *data |= 0100;
+             else {
+                 int32 capacity = tx->serport ? 2 : tx->txbsz;
+                 if (capacity - tmxr_tqln(tx) <= 1)
+                     tmxr_poll_tx(&dcs_desc);
+                 if (!tx->conn ||
+                     ((capacity - tmxr_tqln(tx) > 1) &&
+                      ((tx->txbps == 0) || (tx->txnexttime <= sim_gtime()))))
+                     *data |= 0100;
+             }
          }
 #else
          if ((uptr->STATUS & RSCN_ACT) != 0)
@@ -329,24 +353,48 @@ t_stat dcs_doscan (UNIT *uptr) {
           /* Check if we found it */
           if (dcs_rx_rdy & (1 << dcs_rx_scan)) {
              uptr->STATUS &= ~RSCN_ACT;
-             /* Stop scanner */
+             /* Stop scanner on an actual receiver flag. */
+#if PDP6
+             uptr->STATUS |= RSCN_PENDING;
+             break;
+#else
              set_interrupt(DCS_DEVNUM, uptr->STATUS);
              return SCPE_OK;
+#endif
           }
        }
    }
+#if PDP6
+   /* Periodic polls and CONI must not lose a pending request. A PIA of
+      zero disables delivery, but does not acknowledge the scanner hit. */
+   if ((uptr->STATUS & RSCN_PENDING) != 0 &&
+       (uptr->STATUS & RPI_CHN) != 0) {
+       set_interrupt(DCS_DEVNUM, uptr->STATUS);
+       return SCPE_OK;
+   }
+#endif
    if ((uptr->STATUS & (XSCN_ACT)) != 0) {
        for (;dcs_tx_enable != 0; dcs_tx_scan++) {
           dcs_tx_scan &= 037;
           /* Check if we found it */
           if (dcs_tx_enable & (1 << dcs_tx_scan)) {
              uptr->STATUS &= ~XSCN_ACT;
-             /* Stop scanner */
+             /* Stop scanner on an actual transmitter flag. */
+#if PDP6
+             uptr->STATUS |= XSCN_PENDING;
+             break;
+#else
              set_interrupt(DCS_DEVNUM, (uptr->STATUS >> 6));
              return SCPE_OK;
+#endif
           }
        }
    }
+#if PDP6
+   if ((uptr->STATUS & XSCN_PENDING) != 0 &&
+       (uptr->STATUS & TPI_CHN) != 0)
+       set_interrupt(DCS_DEVNUM, (uptr->STATUS >> 6));
+#endif
    return SCPE_OK;
 }
 
