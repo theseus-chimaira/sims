@@ -117,7 +117,7 @@ p10_install_bin()
     # Replace atomically rather than changing a hardlinked prior binary.
     p10_install_run "$p10_bin_dir/$2" sh -eu -c '
         mkdir -p "$1"
-        tmp=$(mktemp "$1/.$3-v1.XXXXXXXX")
+        tmp=$(mktemp "$1/.$3.XXXXXXXX")
         trap '\''rm -f "$tmp"'\'' EXIT HUP INT TERM
         install -m 755 "$2" "$tmp"
         mv -f "$tmp" "$1/$3"
@@ -340,24 +340,24 @@ echo ">> Using static-link flags:$STATIC_LINK_FLAGS"
 # is too late on hosts without SDL2 development packages.  Preserve the
 # makefile's own discovered paths and prepend the bundled SDL prefix while
 # asking for the command.
-probe_make_paths_v1()
+probe_make_paths()
 {
     $BUILD_MAKE -s GCC="$BUILD_CC" \
-        --eval '.PHONY: __static_paths_v1' \
-        --eval '__static_paths_v1: ; @printf "__SIMH_INCPATH_V1__%s\\n__SIMH_LIBPATH_V1__%s\\n" "$(INCPATH)" "$(LIBPATH)"' \
-        __static_paths_v1
+        --eval '.PHONY: __static_paths' \
+        --eval '__static_paths: ; @printf "__SIMH_INCPATH__%s\\n__SIMH_LIBPATH__%s\\n" "$(INCPATH)" "$(LIBPATH)"' \
+        __static_paths
 }
 
-MAKE_PATHS_V1=$(probe_make_paths_v1)
-SIMH_HOST_INCPATH_V1=$(printf '%s\n' "$MAKE_PATHS_V1" | sed -n 's/^__SIMH_INCPATH_V1__//p')
-SIMH_HOST_LIBPATH_V1=$(printf '%s\n' "$MAKE_PATHS_V1" | sed -n 's/^__SIMH_LIBPATH_V1__//p')
-SDL_PREFIX_V1=$($SDL_CONFIG --prefix)
-if [ -z "$SIMH_HOST_INCPATH_V1" ] || [ -z "$SIMH_HOST_LIBPATH_V1" ] || [ -z "$SDL_PREFIX_V1" ]; then
+MAKE_PATHS=$(probe_make_paths)
+SIMH_HOST_INCPATH=$(printf '%s\n' "$MAKE_PATHS" | sed -n 's/^__SIMH_INCPATH__//p')
+SIMH_HOST_LIBPATH=$(printf '%s\n' "$MAKE_PATHS" | sed -n 's/^__SIMH_LIBPATH__//p')
+SDL_PREFIX=$($SDL_CONFIG --prefix)
+if [ -z "$SIMH_HOST_INCPATH" ] || [ -z "$SIMH_HOST_LIBPATH" ] || [ -z "$SDL_PREFIX" ]; then
     echo "  !! could not determine SIMH/SDL build paths" >&2
     exit 1
 fi
-SIMH_STATIC_INCPATH_V1="$SDL_PREFIX_V1/include $SIMH_HOST_INCPATH_V1"
-SIMH_STATIC_LIBPATH_V1="$SDL_PREFIX_V1/lib $SIMH_HOST_LIBPATH_V1"
+SIMH_STATIC_INCPATH="$SDL_PREFIX/include $SIMH_HOST_INCPATH"
+SIMH_STATIC_LIBPATH="$SDL_PREFIX/lib $SIMH_HOST_LIBPATH"
 
 # --- 2. Build each target, re-linked fully static --------------------------
 for t in $TARGETS; do
@@ -365,8 +365,8 @@ for t in $TARGETS; do
     rm -f "BIN/$t"
     # Grab the single gcc/cc invocation make would run for this target.
     cmd=$($BUILD_MAKE -n GCC="$BUILD_CC" \
-        INCPATH="$SIMH_STATIC_INCPATH_V1" \
-        LIBPATH="$SIMH_STATIC_LIBPATH_V1" \
+        INCPATH="$SIMH_STATIC_INCPATH" \
+        LIBPATH="$SIMH_STATIC_LIBPATH" \
         SDLX_CONFIG="$SDL_CONFIG" \
         "$t" 2>/dev/null | grep -E "^($BUILD_CC|gcc|cc) .* -o " | head -1)
     if [ -z "$cmd" ]; then

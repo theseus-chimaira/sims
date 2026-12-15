@@ -242,52 +242,52 @@ int   dtc_dct = 0;
  */
 static int dtc_selected_unit = -1;
 
-#ifdef PDP6_DTC_PARTIAL_WRITE_V1529
+#ifdef PDP6_DTC_PARTIAL_WRITE
 /* Diagnostic simulator only: fail a Type-551 block write after N
  * changed 36-bit words reach the tape buffer, keeping other words old.
  * Normal simulators have no such modifier or per-word test overhead. */
 extern UNIT dtc_unit[];
-static UNIT *dtc_partial_unit_v1529;
-static unsigned int dtc_partial_block_v1529;
-static unsigned int dtc_partial_limit_v1529;
-static unsigned int dtc_partial_written_v1529;
-static unsigned int dtc_partial_physical_v1529;
-static int dtc_partial_tripped_v1529;
+static UNIT *dtc_partial_unit;
+static unsigned int dtc_partial_block;
+static unsigned int dtc_partial_limit;
+static unsigned int dtc_partial_written;
+static unsigned int dtc_partial_physical;
+static int dtc_partial_tripped;
 
 /* Keep failing retries after the first physical damage. Otherwise an
  * automatic controller retry could silently finish the same write. */
 static int
-dtc_partial_trip_v1529 (UNIT *uptr, int selected, int blk, int32 *status)
+dtc_partial_trip (UNIT *uptr, int selected, int blk, int32 *status)
 {
     unsigned int unit;
 
-    if (!selected || uptr != dtc_partial_unit_v1529 ||
-        (unsigned int)blk != dtc_partial_block_v1529 ||
-        dtc_partial_written_v1529 < dtc_partial_limit_v1529)
+    if (!selected || uptr != dtc_partial_unit ||
+        (unsigned int)blk != dtc_partial_block ||
+        dtc_partial_written < dtc_partial_limit)
         return 0;
     (*status) |= DTB_ILL;
     uptr->CMD = DTC_FNC_STOP;
-    if (!dtc_partial_tripped_v1529) {
+    if (!dtc_partial_tripped) {
         unit = (unsigned int)(uptr - dtc_unit);
         sim_printf("DTC%u: V1529 PARTIALWRITE block %04o after %u "
             "changed word (%u physical words)\n", unit,
-            (unsigned int)blk, dtc_partial_written_v1529,
-            dtc_partial_physical_v1529);
-        dtc_partial_tripped_v1529 = 1;
+            (unsigned int)blk, dtc_partial_written,
+            dtc_partial_physical);
+        dtc_partial_tripped = 1;
     }
     return 1;
 }
 
 static void
-dtc_partial_record_v1529 (UNIT *uptr, int selected, int blk,
+dtc_partial_record (UNIT *uptr, int selected, int blk,
     uint64 prior, uint64 current)
 {
-    if (!selected || uptr != dtc_partial_unit_v1529 ||
-        (unsigned int)blk != dtc_partial_block_v1529)
+    if (!selected || uptr != dtc_partial_unit ||
+        (unsigned int)blk != dtc_partial_block)
         return;
-    ++dtc_partial_physical_v1529;
+    ++dtc_partial_physical;
     if (prior != current)
-        ++dtc_partial_written_v1529;
+        ++dtc_partial_written;
 }
 #endif
 
@@ -300,9 +300,9 @@ t_stat         dtc_reset (DEVICE *dptr);
 t_stat         dtc_attach (UNIT *uptr, CONST char *cptr);
 void           dtc_flush (UNIT *uptr);
 t_stat         dtc_detach (UNIT *uptr);
-#ifdef PDP6_DTC_PARTIAL_WRITE_V1529
-t_stat         dtc_set_partial_write_v1529 (UNIT *, int32, CONST char *, void *);
-t_stat         dtc_clear_partial_write_v1529 (UNIT *, int32, CONST char *, void *);
+#ifdef PDP6_DTC_PARTIAL_WRITE
+t_stat         dtc_set_partial_write (UNIT *, int32, CONST char *, void *);
+t_stat         dtc_clear_partial_write (UNIT *, int32, CONST char *, void *);
 #endif
 
 /* DT data structures
@@ -355,12 +355,12 @@ REG dtc_reg[] = {
     };
 
 MTAB dtc_mod[] = {
-#ifdef PDP6_DTC_PARTIAL_WRITE_V1529
+#ifdef PDP6_DTC_PARTIAL_WRITE
     { MTAB_XTD|MTAB_VUN|MTAB_VALR, 0, NULL, "PARTIALWRITE",
-      &dtc_set_partial_write_v1529, NULL, NULL,
+      &dtc_set_partial_write, NULL, NULL,
       "Fail writes after BLOCK:CHANGED_WORDS changes" },
     { MTAB_XTD|MTAB_VUN, 0, NULL, "NOPARTIALWRITE",
-      &dtc_clear_partial_write_v1529, NULL, NULL,
+      &dtc_clear_partial_write, NULL, NULL,
       "Disarm the partial-write fault" },
 #endif
     { MTAB_XTD|MTAB_VUN, 0, "write enabled", "WRITEENABLED", 
@@ -718,11 +718,11 @@ dtc_svc (UNIT *uptr)
                        break;
 
                   case FNC_WRIT:
-#ifdef PDP6_DTC_PARTIAL_WRITE_V1529
-                       if (dtc_partial_trip_v1529(uptr, selected, blk, status))
+#ifdef PDP6_DTC_PARTIAL_WRITE
+                       if (dtc_partial_trip(uptr, selected, blk, status))
                            break;
                        {
-                           uint64 prior_v1529 = ((uint64)fbuf[off] << 18) |
+                           uint64 prior = ((uint64)fbuf[off] << 18) |
                                (uint64)fbuf[off+1];
 #endif
                        if (dct_read(dtc_dct, &data, 6) == 0) {
@@ -733,9 +733,9 @@ dtc_svc (UNIT *uptr)
                        fbuf[off+1] = data & RMASK;
                        uptr->WRITTEN = 1;
                        uptr->hwmark = uptr->capac;
-#ifdef PDP6_DTC_PARTIAL_WRITE_V1529
-                       dtc_partial_record_v1529(uptr, selected, blk,
-                           prior_v1529, data);
+#ifdef PDP6_DTC_PARTIAL_WRITE
+                       dtc_partial_record(uptr, selected, blk,
+                           prior, data);
                        }
 #endif
                        break;
@@ -1004,11 +1004,11 @@ dtc_svc (UNIT *uptr)
                           (*status) |= DTB_DONE;
                        break;
                   case FNC_WRIT:
-#ifdef PDP6_DTC_PARTIAL_WRITE_V1529
-                       if (dtc_partial_trip_v1529(uptr, selected, blk, status))
+#ifdef PDP6_DTC_PARTIAL_WRITE
+                       if (dtc_partial_trip(uptr, selected, blk, status))
                            break;
                        {
-                           uint64 prior_v1529 = ((uint64)fbuf[off] << 18) |
+                           uint64 prior = ((uint64)fbuf[off] << 18) |
                                (uint64)fbuf[off+1];
 #endif
                        if (dct_read(dtc_dct, &data, 6) == 0)
@@ -1017,9 +1017,9 @@ dtc_svc (UNIT *uptr)
                        fbuf[off+1] = data & RMASK;
                        uptr->WRITTEN = 1;
                        uptr->hwmark = uptr->capac;
-#ifdef PDP6_DTC_PARTIAL_WRITE_V1529
-                       dtc_partial_record_v1529(uptr, selected, blk,
-                           prior_v1529, data);
+#ifdef PDP6_DTC_PARTIAL_WRITE
+                       dtc_partial_record(uptr, selected, blk,
+                           prior, data);
                        }
 #endif
                        break;
@@ -1227,12 +1227,12 @@ dtc_boot(int32 unit_num, DEVICE * dptr)
     return SCPE_OK;
 }
 
-#ifdef PDP6_DTC_PARTIAL_WRITE_V1529
+#ifdef PDP6_DTC_PARTIAL_WRITE
 /* SET DTCn PARTIALWRITE=0145:1: block is octal, count decimal
  * number of CHANGED 36-bit words before persistent failure.
  * Diagnostic-only simulator build; not present in production SIMH. */
 t_stat
-dtc_set_partial_write_v1529 (UNIT *uptr, int32 val, CONST char *cptr,
+dtc_set_partial_write (UNIT *uptr, int32 val, CONST char *cptr,
     void *desc)
 {
     unsigned int block, count;
@@ -1244,24 +1244,24 @@ dtc_set_partial_write_v1529 (UNIT *uptr, int32 val, CONST char *cptr,
         sscanf(cptr, "%o:%u%c", &block, &count, &tail) != 2 ||
         block > 01101U || count == 0U || count >= 0200U)
         return SCPE_ARG;
-    dtc_partial_unit_v1529 = uptr;
-    dtc_partial_block_v1529 = block;
-    dtc_partial_limit_v1529 = count;
-    dtc_partial_written_v1529 = 0U;
-    dtc_partial_physical_v1529 = 0U;
-    dtc_partial_tripped_v1529 = 0;
+    dtc_partial_unit = uptr;
+    dtc_partial_block = block;
+    dtc_partial_limit = count;
+    dtc_partial_written = 0U;
+    dtc_partial_physical = 0U;
+    dtc_partial_tripped = 0;
     return SCPE_OK;
 }
 
 t_stat
-dtc_clear_partial_write_v1529 (UNIT *uptr, int32 val,
+dtc_clear_partial_write (UNIT *uptr, int32 val,
     CONST char *cptr, void *desc)
 {
     (void)uptr;
     (void)val;
     (void)cptr;
     (void)desc;
-    dtc_partial_unit_v1529 = NULL;
+    dtc_partial_unit = NULL;
     return SCPE_OK;
 }
 #endif
@@ -1298,8 +1298,8 @@ t_stat
 dtc_reset (DEVICE *dptr)
 {
     int   i;
-#ifdef PDP6_DTC_PARTIAL_WRITE_V1529
-    dtc_partial_unit_v1529 = NULL;
+#ifdef PDP6_DTC_PARTIAL_WRITE
+    dtc_partial_unit = NULL;
 #endif
 
     dtc_dtsb = dtc_dtsa = 0;                                    /* clear status */

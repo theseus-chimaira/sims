@@ -8272,24 +8272,17 @@ mul_done:
                  else
                      AR = AD;
               } else {
-#if PDP6
-                 /* Compare lost bits to the original sign, even when
-                  * the entire fraction shifts out. */
+                 /* Check every discarded bit against the preserved sign.
+                  * Beyond the magnitude width a negative input loses a
+                  * newly inserted zero. Bound host shifts before use. */
                  if ((((AR ^ AD) & CMASK) >> (SC >= 35 ? 0 : 35 - SC)) ||
                      (SC > 35 && (AD & SMASK))) {
-                     FLAGS |= OVR;
+                     FLAGS |= OVR|TRP1;
+#if PDP6 || KA
                      check_apr_irq();
+#endif
                  }
                  AR = (AR & SMASK) | (SC >= 35 ? 0 : (AR << SC) & CMASK);
-#else
-                 if (((AD << SC) & ~CMASK) != ((AR << SC) & ~CMASK)) {
-                     FLAGS |= OVR|TRP1;
-#if PDP6 | KA
-                     check_apr_irq();
-#endif
-                 }
-                 AR = ((AR << SC) & CMASK) | (AR & SMASK);
-#endif
               }
               set_reg(AC, AR);
               break;
@@ -8349,14 +8342,14 @@ mul_done:
               SC = (AB & RSIGN) ? 0400 - (AB & 0377) : (AB & 0377);
               if (SC == 0)
                   break;
-#if PDP6
               /* Shifting past all 70 fraction bits introduces zero
                * into the outgoing sign comparison on negative input. */
               if (!(AB & RSIGN) && SC > 70 && (AR & SMASK)) {
-                  FLAGS |= OVR;
+                  FLAGS |= OVR|TRP1;
+#if PDP6 || KA
                   check_apr_irq();
-              }
 #endif
+              }
               if (SC > 70)
                    SC = 70;
               AD = (AR & SMASK) ? FMASK : 0;
@@ -8373,8 +8366,7 @@ mul_done:
                              ((AR >> SC) | (AD << (35 - SC)))) & FMASK;
                  }
               } else {
-#if PDP6
-                 /* SHT checks AR0 versus AR1 on every left shift.
+                 /* Check the sign against outgoing bits on every left shift.
                   * This is equivalent to checking all discarded bits
                   * against the original sign, across both limbs. */
                  {
@@ -8382,8 +8374,10 @@ mul_done:
                      uint64 low = (MQ ^ AD) & CMASK;
                      if (SC >= 35 ? (high || (low >> (70 - SC)))
                                   : (high >> (35 - SC))) {
-                         FLAGS |= OVR;
+                         FLAGS |= OVR|TRP1;
+#if PDP6 || KA
                          check_apr_irq();
+#endif
                      }
                      if (SC >= 35) {
                          AR = (AD & SMASK) | ((MQ << (SC - 35)) & CMASK);
@@ -8394,30 +8388,6 @@ mul_done:
                          MQ = (AD & SMASK) | ((MQ << SC) & CMASK);
                      }
                  }
-#else
-                 if (SC >= 35) {
-#if !PDP6
-                      if (((AD << SC) & ~CMASK) != ((AR << SC) & ~CMASK)) {
-                         FLAGS |= OVR|TRP1;
-#if KA
-                         check_apr_irq();
-#endif
-                      }
-#endif
-                      AR = (AD & SMASK) | ((MQ << (SC - 35)) & CMASK);
-                      MQ = (AD & SMASK);
-                 } else {
-                      if ((((AD & CMASK) << SC) & ~CMASK) != ((AR << SC) & ~CMASK)) {
-                         FLAGS |= OVR|TRP1;
-#if PDP6 | KA
-                         check_apr_irq();
-#endif
-                      }
-                      AR = (AD & SMASK) | ((AR << SC) & CMASK) |
-                             (MQ >> (35 - SC));
-                      MQ = (AD & SMASK) | ((MQ << SC) & CMASK);
-                 }
-#endif
               }
               set_reg(AC, AR);
               set_reg(AC+1, MQ);

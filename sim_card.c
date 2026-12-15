@@ -1263,14 +1263,14 @@ sim_card_attach(UNIT * uptr, CONST char *cptr)
         char *tptr = tbuf;
         char *context = NULL;
 #if defined(_MSC_VER)
-#define sim_card_token_v1 strtok_s
+#define sim_card_token strtok_s
 #else
-#define sim_card_token_v1 strtok_r
+#define sim_card_token strtok_r
 #endif
         int32 saved_switches = sim_switches;
 
         strlcpy (tbuf, cptr, sizeof(tbuf));
-        tptr = sim_card_token_v1 (tptr, ",", &context);
+        tptr = sim_card_token (tptr, ",", &context);
         while (tptr) {
             cptr = tptr;
             while (isspace(*cptr))
@@ -1278,7 +1278,7 @@ sim_card_attach(UNIT * uptr, CONST char *cptr)
             r = sim_card_attach (uptr, cptr);
             if (r != SCPE_OK)
                 return r;
-            tptr = sim_card_token_v1 (NULL, ",", &context);
+            tptr = sim_card_token (NULL, ",", &context);
             sim_switches = saved_switches & ~SWMASK('F');
             sim_switches |= SWMASK('S');
         }
