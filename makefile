@@ -564,8 +564,14 @@ ifeq (${WIN32},)  #*nix Environments (&& cygwin)
         LIBPATH += /usr/lib/
       endif
     endif
-    export CPATH = $(subst $() $(),:,$(INCPATH))
-    export LIBRARY_PATH = $(subst $() $(),:,$(LIBPATH))
+    ifeq ($(SIM_STATIC),1)
+      # A static build uses the selected compiler's libc and runtime
+      # search paths. Host library discovery must not override its specs.
+      unexport CPATH LIBRARY_PATH
+    else
+      export CPATH = $(subst $() $(),:,$(INCPATH))
+      export LIBRARY_PATH = $(subst $() $(),:,$(LIBPATH))
+    endif
   endif
   $(info lib paths are: ${LIBPATH})
   $(info include paths are: ${INCPATH})
@@ -606,6 +612,7 @@ ifeq (${WIN32},)  #*nix Environments (&& cygwin)
       LIBEXT = $(LIBEXTSAVE)
     endif
   endif
+  ifneq ($(SIM_STATIC),1)
   # Prefer PCRE2, retaining PCRE1 support for older hosts.
   ifneq (,$(and $(call find_include,pcre2),$(call find_lib,pcre2-8)))
     OS_CCDEFS += -DHAVE_PCRE2_H
@@ -630,6 +637,7 @@ ifeq (${WIN32},)  #*nix Environments (&& cygwin)
       OS_CURSES_DEFS += -DHAVE_NCURSES -lncurses
     endif
   endif
+  endif # optional regex libraries
   ifneq (,$(call find_include,semaphore))
     ifneq (, $(shell grep sem_timedwait $(call find_include,semaphore)))
       OS_CCDEFS += -DHAVE_SEMAPHORE
@@ -642,6 +650,7 @@ ifeq (${WIN32},)  #*nix Environments (&& cygwin)
   ifneq (,$(call find_include,linux/cdrom))
     OS_CCDEFS += -DHAVE_LINUX_CDROM
   endif
+  ifneq ($(SIM_STATIC),1)
   ifneq (,$(call find_include,dlfcn))
     ifneq (,$(call find_lib,dl))
       OS_CCDEFS += -DSIM_HAVE_DLOPEN=$(LIBSOEXT)
@@ -677,9 +686,11 @@ ifeq (${WIN32},)  #*nix Environments (&& cygwin)
     endif
     $(info using libedit: $(call find_include,editline/readline))
   endif
+  endif # dynamic loader and editline
   ifneq (,$(call find_include,utime))
     OS_CCDEFS += -DHAVE_UTIME
   endif
+  ifneq ($(SIM_STATIC),1)
   ifneq (,$(call find_include,png))
     ifneq (,$(call find_lib,png))
       OS_CCDEFS += -DHAVE_LIBPNG
@@ -694,6 +705,7 @@ ifeq (${WIN32},)  #*nix Environments (&& cygwin)
       endif
     endif
   endif
+  endif # optional image libraries
   ifneq (,$(call find_include,glob))
     OS_CCDEFS += -DHAVE_GLOB
   else
@@ -717,14 +729,15 @@ ifeq (${WIN32},)  #*nix Environments (&& cygwin)
     LIBEXT = dll.a
   endif
   ifneq (,$(VIDEO_USEFUL))
-    ifneq (,$(call find_include,SDL2/SDL))
-      ifneq (,$(call find_lib,SDL2))
+    ifneq (,$(or $(SDLX_CONFIG),$(call find_include,SDL2/SDL)))
+      ifneq (,$(or $(SDLX_CONFIG),$(call find_lib,SDL2)))
         ifneq (,$(shell which sdl2-config))
           SDLX_CONFIG = sdl2-config
         endif
         ifneq (,$(SDLX_CONFIG))
           VIDEO_CCDEFS += -DHAVE_LIBSDL -DUSE_SIM_VIDEO `$(SDLX_CONFIG) --cflags`
-          VIDEO_LDFLAGS += `$(SDLX_CONFIG) --libs`
+          SDL_LIBS_OPTION = $(if $(filter 1,$(SIM_STATIC)),--static-libs,--libs)
+          VIDEO_LDFLAGS += `$(SDLX_CONFIG) $(SDL_LIBS_OPTION)`
           VIDEO_FEATURES = - video capabilities provided by libSDL2 (Simple Directmedia Layer)
           DISPLAYL = ${DISPLAYD}/display.c $(DISPLAYD)/sim_ws.c
           DISPLAYVT = ${DISPLAYD}/vt11.c
@@ -847,6 +860,7 @@ ifeq (${WIN32},)  #*nix Environments (&& cygwin)
     endif
   endif
   ifneq (,$(NETWORK_USEFUL))
+    ifneq ($(SIM_STATIC),1)
     ifneq (,$(call find_include,pcap))
       ifneq (,$(shell grep 'pcap/pcap.h' $(call find_include,pcap) | grep include))
         PCAP_H_PATH = $(dir $(call find_include,pcap))pcap/pcap.h
@@ -1053,6 +1067,7 @@ ifeq (${WIN32},)  #*nix Environments (&& cygwin)
         $(info *** Info ***)
       endif
     endif
+    endif # host PCAP and VDE shared-library discovery
     ifneq (,$(call find_include,linux/if_tun))
       # Provide support for Tap networking on Linux
       NETWORK_CCDEFS += -DHAVE_TAP_NETWORK
@@ -1424,11 +1439,11 @@ ifneq ($(DONT_USE_READER_THREAD),)
 endif
 
 CC_OUTSPEC = -o $@
-CC := ${GCC} ${CC_STD} -U__STRICT_ANSI__ ${CFLAGS_G} ${CFLAGS_O} ${CFLAGS_GIT} ${CFLAGS_I} -DSIM_COMPILER="${COMPILER_NAME}" -DSIM_BUILD_TOOL=simh-makefile -I . ${OS_CCDEFS} ${ROMS_OPT}
+CC := ${GCC} ${STATIC_COMPILE_FLAGS} ${CC_STD} -U__STRICT_ANSI__ ${CFLAGS_G} ${CFLAGS_O} ${CFLAGS_GIT} ${CFLAGS_I} -DSIM_COMPILER="${COMPILER_NAME}" -DSIM_BUILD_TOOL=simh-makefile -I . ${OS_CCDEFS} ${ROMS_OPT}
 ifneq (,${SIM_VERSION_MODE})
   CC += -DSIM_VERSION_MODE="${SIM_VERSION_MODE}"
 endif
-LDFLAGS := ${OS_LDFLAGS} ${NETWORK_LDFLAGS} ${LDFLAGS_O}
+LDFLAGS := ${OS_LDFLAGS} ${NETWORK_LDFLAGS} ${LDFLAGS_O} ${STATIC_LINK_FLAGS}
 
 
 #

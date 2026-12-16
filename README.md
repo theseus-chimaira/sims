@@ -4,6 +4,43 @@
 This is a working copy of my Burroughs B5500, Dec PDP6, KA10, KI10, KL10, KS10, SEL32, IBM 360
 and IBM7000 series simulators for SimH.
 
+# Build and install
+
+Use the single shell entry point from this checkout:
+
+    ./build.sh
+    ./build.sh --static
+    ./build.sh pdp6 pdp10-ka
+    ./build.sh --static pdp6
+
+The default dynamic build installs PDP-6, KA10, KI10, KL10, KS10
+and the six IBM 7000-series simulators (701, 704, 7010, 7070,
+7080, 7090). The default static build retains the five PDP targets.
+Explicit simulator target names select either subset in either mode.
+The old STATIC=1 environment setting is equivalent to --static.
+
+GNU make and a native C compiler are required. OpenBSD defaults to
+egcc and requires gmv from GNU coreutils for atomic installation.
+CC or GCC selects the compiler, MAKE selects GNU make, JOBS selects
+parallelism, and TMPDIR defaults to HOME/tmp when unset.
+
+Both modes use the existing makefile target recipes and built-in
+diagnostics. Outputs are BIN/ (dynamic) and sims/ (static).
+Executables are installed into PDP10_PREFIX/bin only after the selected
+build succeeds, using ordinary permissions and atomic replacement.
+PDP10_PREFIX defaults to /usr/local. The script never invokes sudo,
+doas, an authentication helper, or a package installer.
+
+The static profile retains the emulated display devices with headless
+SDL2, plus available TAP and bundled SLiRP support. It does not require
+the optional shared PCAP/VDE, regex, editline or PNG libraries.
+SDL2_CONFIG may select an existing headless static SDL2 installation;
+otherwise the script builds the upstream SDL2 release selected by
+SDL_VERSION in .static-deps. A native static C runtime and compatible
+static SDL2 are necessary. A failed static link is not replaced with a
+dynamic build. glibc can emit real runtime NSS/dynamic-loader caveats
+for static binaries; these warnings are not suppressed.
+
 # Stable released simulators.
 
 # IBM 7000 simulators.

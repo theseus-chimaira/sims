@@ -130,7 +130,7 @@ open-simh                            This is CMAKE_SOURCE_DIR
 |   |                                CMakeLists.txt from the makefile
 |   +-- git-commit-id.cmake          CMake script to update .git-commit-id and
 |   |                                .git-commit-id.h
-|   +-- github_v141_xp.ps1           Visual Studio "XP toolkit" installer PowerShell
+|   +-- github_xp_toolkit.ps1           Visual Studio "XP toolkit" installer PowerShell
 |   |                                script
 |   +-- installer-customizations     Installer-specific customization files
 |   +-- os-features.cmake            Operating system feature probes, e.g., -lm

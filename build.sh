@@ -1,207 +1,81 @@
 #!/bin/sh
-# Build the host component and install into the selected PDP-10 prefix.
-#
-# STATIC=1 builds fully-static, non-PIE (ET_EXEC) binaries instead of the
-# normal dynamic build.  The stock makefile/CMake build only links
-# dynamically; this reuses the exact per-target compile command the
-# makefile generates (via `make -n`) and re-links it statically.  Linux
-# output then depends only on the Linux syscall ABI, so it runs on any
-# reasonably recent Linux system of the same architecture regardless of
-# the host libc.  OpenBSD output similarly runs on compatible OpenBSD
-# systems of the same architecture.
-#
-# The display devices (DPY/III/DD) only need SDL at *link* time.  At run
-# time they default to an in-memory "shadow framebuffer" (see
-# display/sim_ws.c) and never open a window, so we link against a minimal
-# SDL2 built WITHOUT any graphics frontend (dummy video driver only).
-# That keeps the static link self-contained: no X11, Wayland, ALSA,
-# PulseAudio, libudev, ... dependencies to satisfy.
-#
-# For reproducibility the headless SDL2 is always built from source (the
-# host's system SDL2 is whatever the distro shipped - often X11/Wayland
-# enabled - so we do not rely on it).  Point SDL2_CONFIG at an existing
-# headless static SDL2 to skip the source build.
-#
-# Prerequisites for STATIC=1: a C toolchain, GNU make, autotools, and
-# wget or curl.  A system SDL2 development package is not needed.
-#
-# Optional knobs (environment):
-#   PDP10_PREFIX=/usr/local     installation destination (default)
-#   STATIC=1                    build statically-linked binaries
-#   SUDO=sudo                   elevation command for a protected prefix
-#   JOBS=N                      parallel build jobs
-#   CC=cc / GCC=musl-gcc        compiler to build with
-#   SDL2_CONFIG=/path/to/sdl2-config   (STATIC=1) use an existing headless
-#                                      static SDL2 instead of building one
-#   SDL_VERSION=2.30.9          (STATIC=1) SDL2 release to fetch
-#
-# Usage: sh build.sh [target ...]
-#        default targets (STATIC unset): pdp6 pdp10-ka pdp10-ki pdp10-kl
-#                                         pdp10-ks i701 i704 i7010 i7070
-#                                         i7080 i7090
-#        default targets (STATIC=1):     pdp6 pdp10-ka pdp10-ki pdp10-kl
-#                                         pdp10-ks
-
+# Build and install SIMH using the existing GNU make targets.
+# --static selects the headless, self-contained link profile.
+# Both modes compile through make, run its tests, and install as the
+# invoking user. A protected destination must be prepared separately.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$root"
 
+usage()
+{
+    echo "Usage: $0 [--static] [target ...]"
+    echo "Environment: PDP10_PREFIX, TMPDIR, JOBS, CC, GCC, MAKE"
+    echo "Static SDL: SDL2_CONFIG (existing headless static SDL), SDL_VERSION"
+}
+
+# Accept the previous STATIC=1 interface for existing callers.
+case "${STATIC:-0}" in
+    0|'') static=0 ;;
+    1) static=1 ;;
+    *) echo "Invalid STATIC; use 0 or 1" >&2; exit 2 ;;
+esac
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --static) static=1; shift ;;
+        --help|-h) usage; exit 0 ;;
+        --) shift; break ;;
+        -*) usage >&2; exit 2 ;;
+        *) break ;;
+    esac
+done
+if [ "$#" -eq 0 ]; then
+    set -- pdp6 pdp10-ka pdp10-ki pdp10-kl pdp10-ks
+    if [ "$static" -eq 0 ]; then
+        set -- "$@" i701 i704 i7010 i7070 i7080 i7090
+    fi
+fi
+# Only actual simulator targets are installable.
+for target do
+    case "$target" in
+        pdp6|pdp10-ka|pdp10-ki|pdp10-kl|pdp10-ks|i701|i704|i7010|i7070|i7080|i7090|b5500|ibm360|icl1900|sel32) ;;
+        *) echo "Unknown simulator target: $target" >&2; exit 2 ;;
+    esac
+done
+
 : "${PDP10_PREFIX:=/usr/local}"
 case "$PDP10_PREFIX" in /*) ;; *) PDP10_PREFIX="$PWD/$PDP10_PREFIX" ;; esac
-export PDP10_PREFIX
-
 : "${TMPDIR:=$HOME/tmp}"
-export TMPDIR
+export PDP10_PREFIX TMPDIR
 mkdir -p "$TMPDIR"
 
-: "${SUDO:=sudo}"
+JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)}
+case "$JOBS" in ''|*[!0-9]*|0) echo "Invalid JOBS" >&2; exit 2;; esac
 
-case "${STATIC:-0}" in
-    0|''|false|no) STATIC=0 ;;
-    *) STATIC=1 ;;
-esac
-
-if [ -n "${JOBS:-}" ]; then
-    case "$JOBS" in ''|*[!0-9]*|0) echo "invalid JOBS" >&2; exit 2;; esac
-else
-    JOBS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)
-    case $JOBS in
-        ''|*[!0-9]*|0) JOBS=$(sysctl -n hw.ncpu 2>/dev/null || echo 2) ;;
-    esac
-fi
-
-if [ "$#" -gt 0 ]; then
-    TARGETS=$*
-elif [ $STATIC -eq 0 ]; then
-    TARGETS="pdp6 pdp10-ka pdp10-ki pdp10-kl pdp10-ks i701 i704 i7010 i7070 i7080 i7090"
-else
-    TARGETS="pdp6 pdp10-ka pdp10-ki pdp10-kl pdp10-ks"
-fi
-
-### --- installation-only privilege helpers --------------------------------
-# Never elevate a build, only the final install step into PDP10_PREFIX.
-
-p10_path_writable()
-{
-    p10_path=$1
-    # A missing destination inherits the access of its nearest parent.
-    while [ ! -e "$p10_path" ] && [ ! -L "$p10_path" ]; do
-        p10_parent=$(dirname "$p10_path")
-        [ "$p10_parent" != "$p10_path" ] || return 1
-        p10_path=$p10_parent
-    done
-    if [ -d "$p10_path" ]; then
-        [ -w "$p10_path" ] && [ -x "$p10_path" ]
-    elif [ -L "$p10_path" ]; then
-        [ -w "$(dirname "$p10_path")" ] && [ -x "$(dirname "$p10_path")" ]
-    else
-        [ -w "$p10_path" ] && [ -w "$(dirname "$p10_path")" ] &&
-            [ -x "$(dirname "$p10_path")" ]
-    fi
-}
-
-p10_install_run()
-{
-    if p10_path_writable "$1"; then
-        shift
-        "$@"
-    else
-        shift
-        $SUDO "$@"
-    fi
-}
-
-p10_install_bin()
-{
-    p10_bin_dir=$PDP10_PREFIX/bin
-    # Replace atomically rather than changing a hardlinked prior binary.
-    p10_install_run "$p10_bin_dir/$2" sh -eu -c '
-        mkdir -p "$1"
-        tmp=$(mktemp "$1/.$3.XXXXXXXX")
-        trap '\''rm -f "$tmp"'\'' EXIT HUP INT TERM
-        install -m 755 "$2" "$tmp"
-        mv -f "$tmp" "$1/$3"
-    ' sh "$p10_bin_dir" "$1" "$2"
-}
-
-if [ $STATIC -eq 0 ]; then
-    ### --- dynamic build ----------------------------------------------------
-    make -j"$JOBS" GCC="${CC:-cc}" $TARGETS
-    for t in $TARGETS; do p10_install_bin "BIN/$t" "$t"; done
-    exit 0
-fi
-
-### --- static build ---------------------------------------------------------
-
-OUT=$root/sims
-DEPS=$root/.static-deps                 # local prefix for a headless SDL2
-SDL_VERSION=${SDL_VERSION:-2.30.9}
-
-mkdir -p "$OUT"
-
-# SIMH's makefile requires GNU make.  Prefer the conventional gmake name,
-# then accept make only when it identifies itself as GNU make.
-if [ -n "${MAKE:-}" ]; then
-    BUILD_MAKE=$MAKE
-else
-    BUILD_MAKE=
+BUILD_MAKE=${MAKE:-}
+if [ -z "$BUILD_MAKE" ]; then
     for candidate in gmake make; do
-        if command -v "$candidate" >/dev/null 2>&1 &&
-           "$candidate" --version 2>/dev/null | grep 'GNU Make' >/dev/null; then
+        if "$candidate" --version 2>/dev/null | grep -q 'GNU Make'; then
             BUILD_MAKE=$candidate
             break
         fi
     done
 fi
-
-if [ -z "$BUILD_MAKE" ] || ! command -v "$BUILD_MAKE" >/dev/null 2>&1; then
-    echo "  !! GNU make is required (set MAKE to its command name)" >&2
+if [ -z "$BUILD_MAKE" ] || ! "$BUILD_MAKE" --version 2>/dev/null | grep -q 'GNU Make'; then
+    echo "GNU make is required." >&2
     exit 1
 fi
-
-if [ -n "${GCC:-}" ]; then
-    BUILD_CC=$GCC
-elif [ -n "${CC:-}" ]; then
-    BUILD_CC=$CC
-elif command -v musl-gcc >/dev/null 2>&1; then
-    BUILD_CC=musl-gcc
-elif command -v x86_64-linux-musl-gcc >/dev/null 2>&1; then
-    BUILD_CC=x86_64-linux-musl-gcc
-elif command -v cc >/dev/null 2>&1; then
-    BUILD_CC=cc
-elif command -v gcc >/dev/null 2>&1; then
-    BUILD_CC=gcc
-else
-    echo "  !! no C compiler found (set CC or GCC)" >&2
-    exit 1
-fi
-
-if ! command -v "$BUILD_CC" >/dev/null 2>&1; then
-    echo "  !! requested C compiler not found: $BUILD_CC" >&2
-    exit 1
-fi
-
-# Derive optional compiler/linker flags from the selected toolchain rather
-# than from an OS name or a particular linker implementation.
-PROBE_SRC=$OUT/.static-link-probe-$$.c
-PROBE_BIN=$OUT/.static-link-probe-$$
-printf '%s\n' 'int main(void) { return 0; }' >"$PROBE_SRC"
-if ! "$BUILD_CC" "$PROBE_SRC" -static -o "$PROBE_BIN" >/dev/null 2>&1; then
-    rm -f "$PROBE_SRC" "$PROBE_BIN"
-    echo "  !! $BUILD_CC cannot produce a static executable" >&2
-    exit 1
-fi
-STATIC_LINK_FLAGS=-static
-SECTION_FLAGS=
-for flag in -no-pie -ffunction-sections -fdata-sections -Wl,--gc-sections; do
-    if "$BUILD_CC" "$PROBE_SRC" -static "$flag" -o "$PROBE_BIN" >/dev/null 2>&1; then
-        case $flag in
-            -ffunction-sections|-fdata-sections) SECTION_FLAGS="$SECTION_FLAGS $flag" ;;
-            *) STATIC_LINK_FLAGS="$STATIC_LINK_FLAGS $flag" ;;
-        esac
+BUILD_CC=${GCC:-${CC:-}}
+if [ -z "$BUILD_CC" ]; then
+    if [ "$(uname -s)" = OpenBSD ]; then
+        BUILD_CC=egcc
+    elif [ "$static" -eq 1 ] && command -v musl-gcc >/dev/null 2>&1; then
+        BUILD_CC=musl-gcc
+    else
+        BUILD_CC=cc
     fi
-done
-rm -f "$PROBE_SRC" "$PROBE_BIN"
+fi
+command -v "$BUILD_CC" >/dev/null 2>&1 || { echo "Compiler unavailable: $BUILD_CC" >&2; exit 1; }
 
 run_logged()
 {
@@ -220,188 +94,138 @@ fetch()
     url=$1
     output=$2
     if command -v wget >/dev/null 2>&1; then
-        wget -q -O "$output" "$url"
+        wget -q -O "$output.part" "$url"
     elif command -v curl >/dev/null 2>&1; then
-        curl -fL -o "$output" "$url"
+        curl -fL -o "$output.part" "$url"
     else
         echo "  !! wget or curl is required to fetch SDL2" >&2
         exit 1
     fi
+    mv -f "$output.part" "$output"
 }
 
-filter_glibc_static_warnings()
-{
-    awk '
-        /warning: Using '\''(dlopen|getaddrinfo|getservbyname)'\'' in statically linked applications requires at runtime the shared libraries from the glibc version used for linking/ {
-            skip_prev = 0
-            next
-        }
-        /: note: the message above does not take linker garbage collection into account$/ {
-            next
-        }
-        /: in function `[^'\'']*'\''[:]$/ {
-            prev = $0
-            skip_prev = 1
-            next
-        }
-        {
-            if (skip_prev) {
-                print prev
-                skip_prev = 0
-            }
-            print
-        }
-        END {
-            if (skip_prev)
-                print prev
-        }
-    ' "$1"
-}
-
-run_build()
-{
-    target=$1
-    cmd=$2
-    log=$OUT/$target.build.log
-    filtered=$OUT/$target.build.filtered.log
-
-    if ! sh -c "$cmd" >"$log" 2>&1; then
-        cat "$log" >&2
-        exit 1
-    fi
-    filter_glibc_static_warnings "$log" >"$filtered"
-    if [ -s "$filtered" ]; then
-        cat "$filtered" >&2
-        exit 1
-    fi
-    rm -f "$log" "$filtered"
-}
-
-# --- 1. Build (once) a self-contained, headless static libSDL2.a ------------
-#
-# The same minimal SDL2 is built from source on every host so the result
-# does not depend on whatever the distro's SDL2 package enabled.  An
-# existing headless build can be reused via SDL2_CONFIG or $DEPS.
-if [ -n "${SDL2_CONFIG:-}" ] && [ -x "$SDL2_CONFIG" ]; then
-    SDL_CONFIG=$SDL2_CONFIG
-elif [ -x "$DEPS/bin/sdl2-config" ] &&
-     [ "$(cat "$DEPS/.compiler" 2>/dev/null)" = "$BUILD_CC" ] &&
-     [ "$(cat "$DEPS/.source-root" 2>/dev/null)" = "$root" ]; then
-    SDL_CONFIG=$DEPS/bin/sdl2-config
+# Keep output sets separate, and never install old binaries after failure.
+if [ "$static" -eq 1 ]; then
+    OUT=$root/sims
 else
-    echo ">> Building headless static SDL2 $SDL_VERSION into $DEPS"
-    mkdir -p "$DEPS/src"
-    cd "$DEPS/src"
-    tarball="SDL2-$SDL_VERSION.tar.gz"
-    [ -f "$tarball" ] || fetch "https://libsdl.org/release/$tarball" "$tarball"
-    # Extract unless a complete tree (with configure) is already present.
-    [ -f "SDL2-$SDL_VERSION/configure" ] || { rm -rf "SDL2-$SDL_VERSION"; tar xzf "$tarball"; }
-    cd "SDL2-$SDL_VERSION"
-    # Keep the log outside the source tree: SDL's generated makefiles may
-    # remove *.log files there during the build.
-    SDL_BUILD_LOG="$DEPS/SDL2-$SDL_VERSION.build.log"
-    # Generated dependency files contain absolute paths.  Clear them before
-    # reconfiguration so a relocated checkout or prefix rebuilds cleanly.
-    if [ -f Makefile ]; then
-        if ! "$BUILD_MAKE" clean >"$SDL_BUILD_LOG" 2>&1; then
-            # A relocated generated Makefile may be unable to clean itself.
-            # These are SDL's generated-output directories, not source.
-            rm -rf build gen
+    OUT=$root/BIN
+fi
+mkdir -p "$OUT/buildtools"
+probe=
+stage=
+trap 'test -z "$probe" || rm -rf "$probe"; test -z "$stage" || rm -f "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+STATIC_LINK_FLAGS=
+SECTION_FLAGS=
+SDL_CONFIG=${SDL2_CONFIG:-}
+if [ "$static" -eq 1 ]; then
+    probe=$(mktemp -d "$TMPDIR/sims-link.XXXXXXXX")
+    printf '%s\n' 'int main(void) { return 0; }' >"$probe/main.c"
+    "$BUILD_CC" "$probe/main.c" -static -o "$probe/main"
+    (ulimit -c 0; "$probe/main")
+    STATIC_LINK_FLAGS=-static
+    # Linker acceptance alone is insufficient on old native linkers:
+    # each optional flag must also preserve a runnable executable.
+    for flag in -no-pie -ffunction-sections -fdata-sections -Wl,--gc-sections; do
+        if "$BUILD_CC" "$probe/main.c" $SECTION_FLAGS $STATIC_LINK_FLAGS "$flag" \
+                -o "$probe/main" >"$probe/flags.log" 2>&1 &&
+           (ulimit -c 0; "$probe/main") >>"$probe/flags.log" 2>&1; then
+            case "$flag" in
+                -ffunction-sections|-fdata-sections) SECTION_FLAGS="$SECTION_FLAGS $flag" ;;
+                *) STATIC_LINK_FLAGS="$STATIC_LINK_FLAGS $flag" ;;
+            esac
         fi
+    done
+    "$BUILD_CC" "$probe/main.c" $SECTION_FLAGS $STATIC_LINK_FLAGS -o "$probe/main"
+    (ulimit -c 0; "$probe/main")
+    DEPS=$root/.static-deps
+    SDL_VERSION=${SDL_VERSION:-2.30.9}
+    # --- 1. Build (once) a self-contained, headless static libSDL2.a ------------
+    #
+    # The same minimal SDL2 is built from source on every host so the result
+    # does not depend on whatever the distro's SDL2 package enabled.  An
+    # existing headless build can be reused via SDL2_CONFIG or $DEPS.
+    if [ -n "${SDL2_CONFIG:-}" ]; then
+        command -v "$SDL2_CONFIG" >/dev/null 2>&1 || exit 1
+        SDL_CONFIG=$SDL2_CONFIG
+    elif [ -x "$DEPS/bin/sdl2-config" ] &&
+         [ "$(cat "$DEPS/.compiler" 2>/dev/null)" = "$BUILD_CC" ] &&
+         [ "$(cat "$DEPS/.source-root" 2>/dev/null)" = "$root" ] &&
+         [ "$(cat "$DEPS/.profile" 2>/dev/null)" = headless ] &&
+         [ "$(cat "$DEPS/.release" 2>/dev/null)" = "$SDL_VERSION" ]; then
+        SDL_CONFIG=$DEPS/bin/sdl2-config
+    else
+        echo ">> Building headless static SDL2 $SDL_VERSION into $DEPS"
+        mkdir -p "$DEPS/src"
+        cd "$DEPS/src"
+        tarball="SDL2-$SDL_VERSION.tar.gz"
+        [ -f "$tarball" ] || fetch "https://libsdl.org/release/$tarball" "$tarball"
+        # Extract unless a complete tree (with configure) is already present.
+        [ -f "SDL2-$SDL_VERSION/configure" ] || { rm -rf "SDL2-$SDL_VERSION"; tar xzf "$tarball"; }
+        cd "SDL2-$SDL_VERSION"
+        # Keep the log outside the source tree: SDL's generated makefiles may
+        # remove *.log files there during the build.
+        SDL_BUILD_LOG="$DEPS/SDL2-$SDL_VERSION.build.log"
+        # Generated dependency files contain absolute paths.  Clear them before
+        # reconfiguration so a relocated checkout or prefix rebuilds cleanly.
+        if [ -f Makefile ]; then
+            run_logged "SDL2 clean" "$SDL_BUILD_LOG" "$BUILD_MAKE" clean
+        fi
+        # Keep the full SDL API (so sim_video.c links) but drop every backend
+        # that would introduce an external shared-library dependency.  The
+        # dummy video/audio drivers remain and are all we need headless.
+        run_logged "SDL2 configure" "$SDL_BUILD_LOG" \
+            env CC="$BUILD_CC" ./configure --prefix="$DEPS" --disable-shared --enable-static \
+            --without-x --disable-loadso \
+            --disable-video-x11 --disable-video-wayland --disable-video-kmsdrm \
+            --disable-video-vulkan \
+            --disable-video-opengl --disable-video-opengles --disable-video-opengles2 \
+            --disable-alsa --disable-pulseaudio --disable-jack --disable-pipewire \
+            --disable-sndio --disable-esd --disable-arts --disable-nas \
+            --disable-libudev --disable-dbus --disable-ibus --disable-fcitx
+        run_logged "SDL2 build" "$SDL_BUILD_LOG" \
+            "$BUILD_MAKE" -j"$JOBS"
+        run_logged "SDL2 install" "$SDL_BUILD_LOG" "$BUILD_MAKE" install
+        printf '%s\n' "$BUILD_CC" >"$DEPS/.compiler"
+        printf '%s\n' "$root" >"$DEPS/.source-root"
+        printf '%s\n' headless >"$DEPS/.profile"
+        printf '%s\n' "$SDL_VERSION" >"$DEPS/.release"
+        cd "$root"
+        SDL_CONFIG=$DEPS/bin/sdl2-config
     fi
-    # Keep the full SDL API (so sim_video.c links) but drop every backend
-    # that would introduce an external shared-library dependency.  The
-    # dummy video/audio drivers remain and are all we need headless.
-    run_logged "SDL2 configure" "$SDL_BUILD_LOG" \
-        env CC="$BUILD_CC" ./configure --prefix="$DEPS" --disable-shared --enable-static \
-        --without-x \
-        --disable-video-x11 --disable-video-wayland --disable-video-kmsdrm \
-        --disable-video-vulkan \
-        --disable-video-opengl --disable-video-opengles --disable-video-opengles2 \
-        --disable-alsa --disable-pulseaudio --disable-jack --disable-pipewire \
-        --disable-sndio --disable-esd --disable-arts --disable-nas \
-        --disable-libudev --disable-dbus --disable-ibus --disable-fcitx
-    run_logged "SDL2 build" "$SDL_BUILD_LOG" \
-        "$BUILD_MAKE" -j"$JOBS"
-    run_logged "SDL2 install" "$SDL_BUILD_LOG" "$BUILD_MAKE" install
-    printf '%s\n' "$BUILD_CC" >"$DEPS/.compiler"
-    printf '%s\n' "$root" >"$DEPS/.source-root"
-    cd "$root"
-    SDL_CONFIG=$DEPS/bin/sdl2-config
+    echo ">> Using SDL2: $SDL_CONFIG"
+    echo ">> Using compiler: $BUILD_CC"
+    echo ">> Using GNU make: $BUILD_MAKE"
+    echo ">> Using static-link flags:$STATIC_LINK_FLAGS"
+
+
+    printf '%s\n' '#include <SDL.h>' 'int main(void) { SDL_Quit(); return 0; }' >"$probe/sdl.c"
+    # sdl2-config emits compiler/linker arguments, not shell code.
+    "$BUILD_CC" $STATIC_LINK_FLAGS $("$SDL_CONFIG" --cflags) "$probe/sdl.c" \
+        $("$SDL_CONFIG" --static-libs) -o "$probe/sdl"
+    (ulimit -c 0; "$probe/sdl")
 fi
-echo ">> Using SDL2: $SDL_CONFIG"
-echo ">> Using compiler: $BUILD_CC"
-echo ">> Using GNU make: $BUILD_MAKE"
-echo ">> Using static-link flags:$STATIC_LINK_FLAGS"
 
-# The SIMH makefile decides whether to compile display devices before the
-# compiler command is emitted.  Its normal library discovery only sees host
-# installation paths, so merely rewriting sdl2-config in the emitted command
-# is too late on hosts without SDL2 development packages.  Preserve the
-# makefile's own discovered paths and prepend the bundled SDL prefix while
-# asking for the command.
-probe_make_paths()
-{
-    $BUILD_MAKE -s GCC="$BUILD_CC" \
-        --eval '.PHONY: __static_paths' \
-        --eval '__static_paths: ; @printf "__SIMH_INCPATH__%s\\n__SIMH_LIBPATH__%s\\n" "$(INCPATH)" "$(LIBPATH)"' \
-        __static_paths
-}
+# On the supported hosts, gmv/mv -T makes publication atomic even when
+# an old destination is a symlink. Do not follow or modify its target.
+MOVE=mv
+if [ "$(uname -s)" = OpenBSD ]; then MOVE=gmv; fi
 
-MAKE_PATHS=$(probe_make_paths)
-SIMH_HOST_INCPATH=$(printf '%s\n' "$MAKE_PATHS" | sed -n 's/^__SIMH_INCPATH__//p')
-SIMH_HOST_LIBPATH=$(printf '%s\n' "$MAKE_PATHS" | sed -n 's/^__SIMH_LIBPATH__//p')
-SDL_PREFIX=$($SDL_CONFIG --prefix)
-if [ -z "$SIMH_HOST_INCPATH" ] || [ -z "$SIMH_HOST_LIBPATH" ] || [ -z "$SDL_PREFIX" ]; then
-    echo "  !! could not determine SIMH/SDL build paths" >&2
-    exit 1
-fi
-SIMH_STATIC_INCPATH="$SDL_PREFIX/include $SIMH_HOST_INCPATH"
-SIMH_STATIC_LIBPATH="$SDL_PREFIX/lib $SIMH_HOST_LIBPATH"
+echo "Building $* with $BUILD_CC (static=$static)"
+# The ordinary target recipes also execute the built-in diagnostics.
+"$BUILD_MAKE" -B -j"$JOBS" GCC="$BUILD_CC" BIN="$OUT/" \
+    SIM_STATIC="$static" STATIC_COMPILE_FLAGS="$SECTION_FLAGS" \
+    STATIC_LINK_FLAGS="$STATIC_LINK_FLAGS" \
+    ${SDL_CONFIG:+SDLX_CONFIG="$SDL_CONFIG"} "$@"
 
-# --- 2. Build each target, re-linked fully static --------------------------
-for t in $TARGETS; do
-    echo "=== $t ==="
-    rm -f "BIN/$t"
-    # Grab the single gcc/cc invocation make would run for this target.
-    cmd=$($BUILD_MAKE -n GCC="$BUILD_CC" \
-        INCPATH="$SIMH_STATIC_INCPATH" \
-        LIBPATH="$SIMH_STATIC_LIBPATH" \
-        SDLX_CONFIG="$SDL_CONFIG" \
-        "$t" 2>/dev/null | grep -E "^($BUILD_CC|gcc|cc) .* -o " | head -1)
-    if [ -z "$cmd" ]; then
-        echo "  !! could not obtain build command for $t" >&2
-        exit 1
-    fi
-    # Drop optional-feature probes from the normal dynamic build.  These
-    # either fail without host static archives (PCRE/VDE), add dynamic
-    # loader calls (dlopen), or are not needed by these headless static
-    # binaries.
-    cmd=$(printf '%s' "$cmd" \
-        | sed -e 's/-DHAVE_PCRE_H//g' \
-              -e 's/-DSIM_HAVE_DLOPEN=[^ ]*//g' \
-              -e 's/-DHAVE_VDE_NETWORK//g' \
-              -e 's/-DHAVE_LIBPNG//g' \
-              -e 's/-DHAVE_ZLIB//g' \
-              -e 's/-DHAVE_EDITLINE//g' \
-              -e 's/ -lpcre / /g' \
-              -e 's/ -ldl / /g' \
-              -e 's/ -lvdeplug / /g' \
-              -e 's/ -ledit / /g' \
-              -e 's/ -lpng / /g' \
-              -e 's/ -lz / /g')
-    # Point SDL at our headless static build and link it statically.
-    cmd=$(printf '%s' "$cmd" \
-        | sed -e "s#\`sdl2-config --cflags\`#\`$SDL_CONFIG --cflags\`#g" \
-              -e "s#\`sdl2-config --libs\`#\`$SDL_CONFIG --static-libs\`#g")
-    # Force a fully-static, non-PIE (ET_EXEC) link; discard unused socket
-    # helpers so static glibc does not warn about unused NSS entry points.
-    cmd=$(printf '%s' "$cmd" \
-        | sed -e "s# -o BIN/$t# $SECTION_FLAGS $STATIC_LINK_FLAGS -o $OUT/$t#")
-    run_build "$t" "$cmd"
-    file "$OUT/$t"
+for target do
+    test -x "$OUT/$target"
 done
-echo "=== built: binaries in $OUT ==="
-
-# --- 3. Install --------------------------------------------------------
-for t in $TARGETS; do p10_install_bin "$OUT/$t" "$t"; done
+mkdir -p "$PDP10_PREFIX/bin"
+for target do
+    stage=$(mktemp "$PDP10_PREFIX/bin/.$target.XXXXXXXX")
+    install -m 755 "$OUT/$target" "$stage"
+    "$MOVE" -fT -- "$stage" "$PDP10_PREFIX/bin/$target"
+    stage=
+    echo "Installed $PDP10_PREFIX/bin/$target"
+done

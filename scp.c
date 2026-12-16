@@ -2717,10 +2717,13 @@ static SHTAB show_unit_tab[] = {
 static
 int setenv(const char *envname, const char *envval, int overwrite)
 {
-char *envstr = (char *)malloc(strlen(envname)+strlen(envval)+2);
+size_t envsize = strlen(envname) + strlen(envval) + 2;
+char *envstr = (char *)malloc(envsize);
 int r;
 
-sprintf(envstr, "%s=%s", envname, envval);
+if (!envstr)
+    return -1;
+snprintf(envstr, envsize, "%s=%s", envname, envval);
 #if defined(_WIN32)
 r = _putenv(envstr);
 free(envstr);
@@ -13527,7 +13530,7 @@ for (i=0; i < exp->size; i++) {
                 int end_offs, start_offs;
 
                 sim_capture_offsets(ep, j, &start_offs, &end_offs);
-                sprintf (env_name, "_EXPECT_MATCH_GROUP_%" SIZE_T_FMT "u", j);
+                snprintf (env_name, sizeof(env_name), "_EXPECT_MATCH_GROUP_%" SIZE_T_FMT "u", j);
                 if (start_offs >= 0 && end_offs >= start_offs) {
                     memcpy (buf, &cbuf[start_offs], end_offs - start_offs);
                     buf[end_offs - start_offs] = '\0';
@@ -13543,9 +13546,9 @@ for (i=0; i < exp->size; i++) {
                     }
                 }
             for (; j<sim_exp_match_sub_count; j++) {
-                char env_name[32];
+                char env_name[48];
 
-                sprintf (env_name, "_EXPECT_MATCH_GROUP_%d", (int)j);
+                snprintf (env_name, sizeof(env_name), "_EXPECT_MATCH_GROUP_%" SIZE_T_FMT "u", j);
                 setenv (env_name, "", 1);      /* Remove previous extra environment variables */
                 }
             sim_exp_match_sub_count = ep->re_nsub;
