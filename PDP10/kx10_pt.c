@@ -243,6 +243,11 @@ t_stat ptr_devio(uint32 dev, uint64 *data) {
 
     case CONO:
          clr_interrupt(dev);
+#if PDP6
+         /* CONO clears the reader before applying its new control bits. */
+         sim_cancel(&ptr_unit);
+         uptr->u6 = 0; /* character count of the new input item */
+#endif
          uptr->STATUS = (PI_DONE|DONE_FLG|BUSY_FLG|BIN_FLG) & *data;
          if ((uptr->flags & UNIT_ATT))
              uptr->STATUS |= TAPE_PR;
@@ -257,6 +262,17 @@ t_stat ptr_devio(uint32 dev, uint64 *data) {
          break;
 
     case DATAI:
+#if PDP6
+         if (uptr->STATUS & DONE_FLG)
+             *data = ((uint64)uptr->CHL << 18) | uptr->CHR;
+         if (!(uptr->STATUS & BUSY_FLG)) {
+             uptr->CHR = uptr->CHL = uptr->u6 = 0;
+             uptr->STATUS &= ~DONE_FLG;
+             uptr->STATUS |= BUSY_FLG;
+             clr_interrupt(dev);
+             sim_activate(uptr, uptr->wait);
+         }
+#else
          if ((uptr->STATUS & DONE_FLG)) {
              *data = ((uint64)uptr->CHL) << 18;
              *data |= ((uint64)uptr->CHR);
@@ -265,6 +281,7 @@ t_stat ptr_devio(uint32 dev, uint64 *data) {
              sim_activate (&ptr_unit, ptr_unit.wait);
          }
              uptr->STATUS |= BUSY_FLG;
+#endif
          sim_debug(DEBUG_DATAIO, &ptr_dev, "PT: DATAI %012llo\n", *data);
          break;
     case DATAO:
@@ -280,19 +297,41 @@ t_stat ptr_svc (UNIT *uptr)
     uint64    word;
     int       count = (uptr->STATUS & BIN_FLG) ? 6 : 1;
 
+#if PDP6
+    /* Type 760 asserts ready only after a complete input item. An
+       absent tape or EOF provides no strobe, so leave a busy reader
+       waiting for input instead of inventing a zero word/interrupt. */
+    if (!(uptr->STATUS & BUSY_FLG) || !(uptr->flags & UNIT_ATT))
+        return SCPE_OK;
+#else
     uptr->STATUS &= ~BUSY_FLG;
     uptr->STATUS |= DONE_FLG;
     set_interrupt(PR_DEVNUM, uptr->STATUS);
 
     if ((uptr->flags & UNIT_ATT) == 0)                   /* attached? */
         return SCPE_OK;
+#endif
+#if PDP6
+    /* The shift register and accepted-character count survive an
+       interrupted feed. A subsequent attachment continues the item. */
+    count -= uptr->u6;
+    word = ((uint64)uptr->CHL << 18) | uptr->CHR;
+#else
     word = 0;
+#endif
     while (count > 0) {
         if ((temp = getc (uptr->fileref)) == EOF) {
+#if PDP6
+           uptr->CHL = (word >> 18) & RMASK;
+           uptr->CHR = word & RMASK;
+           uptr->u6 = ((uptr->STATUS & BIN_FLG) ? 6 : 1) - count;
+           return ferror(uptr->fileref) ? SCPE_IOERR : SCPE_OK;
+#else
            if (feof (uptr->fileref)) {
              uptr->STATUS &= ~TAPE_PR;
              break;
            }
+#endif
         }
         if (uptr->STATUS & BIN_FLG) {
            if (temp & 0200) {
@@ -307,6 +346,12 @@ t_stat ptr_svc (UNIT *uptr)
     }
     uptr->CHL = (word >> 18) & RMASK;
     uptr->CHR = word & RMASK;
+#if PDP6
+    uptr->u6 = 0;
+    uptr->STATUS &= ~BUSY_FLG;
+    uptr->STATUS |= DONE_FLG;
+    set_interrupt(PR_DEVNUM, uptr->STATUS);
+#endif
     return SCPE_OK;
 }
 
@@ -371,6 +416,9 @@ t_stat ptr_reset (DEVICE *dptr)
     uptr->CHR = 0;
     uptr->CHL = 0;
     uptr->STATUS = 0;
+#if PDP6
+    uptr->u6 = 0;
+#endif
     clr_interrupt(PR_DEVNUM);
     sim_cancel (&ptr_unit);                                 /* deactivate unit */
     return SCPE_OK;
@@ -384,6 +432,10 @@ t_stat ptr_attach (UNIT *uptr, CONST char *cptr)
 
     reason = attach_unit (uptr, cptr);
     uptr->STATUS |= TAPE_PR;
+#if PDP6
+    if (reason == SCPE_OK && (uptr->STATUS & BUSY_FLG))
+        sim_activate(uptr, uptr->wait);
+#endif
     return reason;
 }
 
@@ -392,6 +444,9 @@ t_stat ptr_attach (UNIT *uptr, CONST char *cptr)
 t_stat ptr_detach (UNIT *uptr)
 {
     uptr->STATUS &= ~TAPE_PR;
+#if PDP6
+    sim_cancel(uptr);
+#endif
     return detach_unit (uptr);
 }
 

@@ -161,8 +161,15 @@ int     push_ovf;                             /* Push stack overflow */
 int     mem_prot;                             /* Memory protection flag */
 #endif
 int     nxm_flag;                             /* Non-existant memory flag */
-#if KA | KI
+#if KA | KI | PDP6
 int     nxm_stop;                             /* Non-existant memory stop flag */
+#if PDP6
+/* A disabled NXM restart stops at the outstanding memory operation.
+   1: read (PC not advanced), 2: write (PC already advanced on Type 166). */
+static int pdp6_nxm_wait;
+#endif
+#endif
+#if KA | KI
 int     adr_flag;                             /* Address break flag */
 int     adr_cond;                             /* Address condition swiches */
 #endif
@@ -513,6 +520,7 @@ REG cpu_reg[] = {
     { FLDATAD (CLK, clk_flg, 0, "Clock interrupt") },
     { FLDATAD (OV, ov_irq, 0, "Overflow enable") },
 #if PDP6
+    { FLDATAD (NXMSTOP, nxm_stop, 0, "Disable nonexistent-memory restart") },
     { FLDATAD (PCCHG, pcchg_irq, 0, "PC Change interrupt") },
     { FLDATAD (USERIO, user_io, 0, "User I/O") },
     { FLDATAD (UUOSYNC, ex_uuo_sync, 0, "UUO Op") },
@@ -938,10 +946,27 @@ void clr_interrupt(int dev) {
  * Check if there is any pending interrupts return 0 if none,
  * else set pi_enc to highest level and return 1.
  */
+#if PDP6
+/* Type 166 PIR STB: latch enabled bus requests even with PI off.
+   Held levels are excluded. Sampling is inhibited during PI cycles. */
+static void pdp6_sample_pi(void)
+{
+    if (!pi_cycle && !pdp6_nxm_wait) {
+        PIR = (PIR | (IOB_PI & PIE)) & ~PIH;
+        pi_pending = (PIR | IOB_PI) != 0;
+    }
+}
+#endif
+
 int check_irq_level() {
     int i, lvl;
     int pi_req;
 
+#if PDP6
+    if (pdp6_nxm_wait)
+        return 0;
+    pdp6_sample_pi();
+#endif
     /* If PXCT don't check for interrupts */
     if (xct_flag != 0)
         return 0;
@@ -962,10 +987,14 @@ int check_irq_level() {
 #endif
        return 0;
     }
+#if PDP6
+    pi_req = PIR;
+#else
     lvl = IOB_PI;
     if (lvl == 0)
        pi_pending = 0;
     pi_req = (lvl & PIE) | PIR;
+#endif
 #if MPX_DEV
     /* Check if interrupt on PI channel 1 */
     if (mpx_enable && cpu_unit[0].flags & UNIT_MPX &&
@@ -1066,6 +1095,10 @@ t_stat dev_pi(uint32 dev, uint64 *data) {
            PIE |= (*data & 0177);
         if (res & 04000) { /* Bit 24 */
            PIR |= (*data & 0177);
+#if PDP6
+           /* Type 166 PIR flip-flops exclude already held breaks. */
+           PIR &= ~PIH;
+#endif
            pi_pending = 1;
         }
 #if MPX_DEV
@@ -4190,9 +4223,9 @@ int Mem_write_ka(int flag, int cur_context) {
  * Check if the last operation caused a APR IRQ to be generated.
  */
 void check_apr_irq() {
-     if (pi_enable && apr_irq) {
+     clr_interrupt(0);
+     if (apr_irq) {
          int flg = 0;
-         clr_interrupt(0);
          flg |= ((FLAGS & OVR) != 0) & ov_irq;
          flg |= ((FLAGS & PCHNG) != 0) & pcchg_irq;
          flg |= nxm_flag | mem_prot | push_ovf;
@@ -4287,8 +4320,14 @@ t_stat dev_apr(uint32 dev, uint64 *data) {
 #define get_reg(reg)                 FM[(reg) & 017]
 #define set_reg(reg, value)          FM[(reg) & 017] = value
 
+/* Transient Type 166 read protection abort, consumed at instruction end. */
+static int pdp6_protected_read;
+
 int page_lookup(t_addr addr, int flag, t_addr *loc, int wr, int cur_context, int fetch) {
-      if (!flag && (FLAGS & USER) != 0) {
+      /* Type 166 EX ILL OP inhibits relocation throughout UUO dispatch,
+         including the save at 040 and the vector fetch at 041. USER
+         remains set until JSR saves the original flags. */
+      if (!flag && !ill_op && (FLAGS & USER) != 0) {
           if (addr <= Pl) {
              *loc = (addr + Rl) & RMASK;
              return 1;
@@ -4309,16 +4348,25 @@ int Mem_read(int flag, int cur_context, int fetch, int mod) {
     if (AB < 020) {
         MB = get_reg(AB);
     } else {
-        if (!page_lookup(AB, flag, &addr, 0, cur_context, fetch))
-            return 1;
-        if (addr >= MEMSIZE) {
-            nxm_flag = 1;
-            check_apr_irq();
+        if (!page_lookup(AB, flag, &addr, 0, cur_context, fetch)) {
+            /* MC ILLEG ADDRESS goes to ST7 before execution/PC increment. */
+            pdp6_protected_read = 1;
             return 1;
         }
-        if (sim_brk_summ && sim_brk_test(AB, SWMASK('R')))
-            watch_stop = 1;
-        MB = M[addr];
+        if (addr >= MEMSIZE) {
+            /* MC NON EXIST MEM RST completes the read with cleared MB. */
+            nxm_flag = 1;
+            if (nxm_stop) {
+                pdp6_nxm_wait = 1;
+                return 1;
+            }
+            check_apr_irq();
+            MB = 0;
+        } else {
+            if (sim_brk_summ && sim_brk_test(AB, SWMASK('R')))
+                watch_stop = 1;
+            MB = M[addr];
+        }
     }
     if (fetch == 0 && hst_lnt) {
         hst[hst_p].mb = MB;
@@ -4344,8 +4392,13 @@ int Mem_write(int flag, int cur_context) {
             return 1;
         if (addr >= MEMSIZE) {
             nxm_flag = 1;
+            if (nxm_stop) {
+                pdp6_nxm_wait = 2;
+                return 1;
+            }
             check_apr_irq();
-            return 1;
+            /* The write restart completes without a receiving memory. */
+            return 0;
         }
         if (sim_brk_summ && sim_brk_test(AB, SWMASK('W')))
             watch_stop = 1;
@@ -4544,6 +4597,10 @@ if ((reason = build_dev_tab ()) != SCPE_OK)            /* build, chk dib_tab */
 /* Main instruction fetch/decode loop: check clock queue, intr, trap, bkpt */
    f_load_pc = 1;
    f_inst_fetch = 1;
+#if PDP6
+   pdp6_protected_read = 0;
+   pdp6_nxm_wait = 0;
+#endif
    ind = 0;
    uuo_cycle = 0;
    pi_cycle = 0;
@@ -4635,6 +4692,9 @@ if ((reason = build_dev_tab ()) != SCPE_OK)            /* build, chk dib_tab */
 
     /* Normal instruction */
     if (f_load_pc) {
+#if PDP6
+        pdp6_protected_read = 0;
+#endif
         modify = 0;
         xct_flag = 0;
 #if KI | KL | KS
@@ -4788,8 +4848,17 @@ no_fetch:
 in_loop:
 #endif
          if (ind & !pi_rq) {
-             if (Mem_read(pi_cycle | uuo_cycle, 1, 0, 0))
+             if (Mem_read(pi_cycle | uuo_cycle, 1, 0, 0)) {
+#if PDP6
+                 /* MC ILLEG ADDRESS aborts effective-address resolution.
+                    Sample PI at the aborted instruction boundary, as for
+                    a failed instruction fetch, before retrying the PC. */
+                 pi_rq = check_irq_level();
+                 if (pi_rq)
+                     goto st_pi;
+#endif
                  goto last;
+             }
 #if KL
              /* Check if extended indexing */
              if (QKLB && t20_page && (cur_sect != 0 || glb_sect)) {
@@ -12116,6 +12185,17 @@ fetch_opr:
     }
 
 last:
+#if PDP6
+    if (pdp6_nxm_wait) {
+        /* No memory restart and no interrupt acceptance on this access.
+           SIMH exposes a stopped architectural state, not the live bus
+           cycle or the Type 166 manual memory-continue pulse. */
+        if (pdp6_nxm_wait == 2 && !f_pc_inh && !pi_cycle)
+            kx10_pc = (kx10_pc + 1) & RMASK;
+        RUN = 0;
+        return STOP_ACCESS;
+    }
+#endif
     modify = 0;
 #if BBN
     if (QBBN && page_fault) {
@@ -12276,6 +12356,12 @@ last:
 #endif
 
 
+#if PDP6
+    if (pdp6_protected_read) {
+        f_pc_inh = 1;
+        pdp6_protected_read = 0;
+    }
+#endif
 #if KI | KL | KS
     if (!f_pc_inh && (trap_flag == 0)  && !pi_cycle) {
         FLAGS &= ~ADRFLT;
@@ -12335,6 +12421,11 @@ last:
            pi_hold = pi_ov;
            if ((!pi_hold) && f_inst_fetch) {
                 pi_cycle = 0;
+#if PDP6
+                /* Successful even-vector data transfer acknowledges the
+                   request without retaining a hold (PI BLK RST). */
+                PIR &= ~(0200 >> pi_enc);
+#endif
            } else {
                 AB = pi_vect | pi_ov;
 #if KI | KL
@@ -12389,6 +12480,9 @@ last:
         restore_pi_hold();
         pi_restore = 0;
     }
+#if PDP6
+    pdp6_sample_pi();
+#endif
     sim_interval--;
     if (f_load_pc && !pi_cycle && instr_count != 0 && --instr_count == 0) {
 #if ITS
@@ -13733,6 +13827,8 @@ t_stat cpu_reset (DEVICE *dptr)
     push_ovf = mem_prot = 0;
 #if PDP6
     user_io = 0;
+    ill_op = ex_uuo_sync = 0;
+    pdp6_protected_read = 0;
 #endif
 #if ITS | BBN
     page_enable = 0;
