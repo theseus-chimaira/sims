@@ -958,6 +958,18 @@ static void pdp6_sample_pi(void)
 }
 #endif
 
+#if KA
+/* PIR STB occurs on a memory request, before the memory response.
+ * A combined read/modify/write cycle has only one request. */
+static void ka_sample_pi(void)
+{
+    if (!pi_cycle) {
+        PIR = (PIR | (IOB_PI & PIE)) & ~PIH;
+        pi_pending = (PIR | IOB_PI) != 0;
+    }
+}
+#endif
+
 int check_irq_level() {
     int i, lvl;
     int pi_req;
@@ -973,7 +985,7 @@ int check_irq_level() {
 
     /* If not enabled, check if any pending Processor IRQ */
     if (pi_enable == 0) {
-#if !PDP6
+#if !PDP6 && !KA
        if (PIR != 0) {
            pi_enc = 1;
            for(lvl = 0100; lvl != 0; lvl >>= 1) {
@@ -987,7 +999,7 @@ int check_irq_level() {
 #endif
        return 0;
     }
-#if PDP6
+#if PDP6 | KA
     pi_req = PIR;
 #else
     lvl = IOB_PI;
@@ -4142,7 +4154,10 @@ int page_lookup_ka(t_addr addr, int flag, t_addr *loc, int wr, int cur_context, 
       if (adr_cond && addr == AS)
         address_conditions (fetch, wr);
 
-      if (!flag && (FLAGS & USER) != 0) {
+      /* EX PI SYNC suppresses relocation for the entire vector,
+         not just its instruction fetch. USER itself is retained until
+         a control transfer leaves the interrupted mode. */
+      if (!flag && !pi_cycle && (FLAGS & USER) != 0) {
           if (addr <= Pl) {
              *loc = (addr + Rl) & RMASK;
              return 1;
@@ -4163,18 +4178,33 @@ int page_lookup_ka(t_addr addr, int flag, t_addr *loc, int wr, int cur_context, 
       return 1;
 }
 
-int Mem_read_ka(int flag, int cur_context, int fetch, int mod) {
+static int ka_read_cycle(int flag, int cur_context, int fetch, int mod, int indirect) {
     t_addr addr = AB;
+
+    ka_sample_pi();
+    modify = mod;
 
     if (AB < 020) {
         MB = get_reg(AB);
     } else {
-        if (!page_lookup_ka(AB, flag, &addr, mod, cur_context, fetch))
+        if (!page_lookup_ka(AB, flag, &addr, mod, cur_context, fetch)) {
+            /* IT0/AT4 -> MC ILLEG ADR -> IT1: the request cleared
+               IR/AR for fetch or AR for indirect address resolution. */
+            if (indirect || fetch) {
+                MB = 0;
+                return 0;
+            }
             return 1;
+        }
         if (addr >= MEMSIZE) {
             nxm_flag = 1;
             check_apr_irq();
-            return 1;
+            if (nxm_stop)
+                return 1;
+            /* KA10 clears AR before a memory read; MC NXM RD
+             * restarts the processor without a memory response. */
+            MB = 0;
+            return 0;
         }
         if (sim_brk_summ && sim_brk_test(AB, SWMASK('R')))
             watch_stop = 1;
@@ -4188,6 +4218,10 @@ int Mem_read_ka(int flag, int cur_context, int fetch, int mod) {
     return 0;
 }
 
+int Mem_read_ka(int flag, int cur_context, int fetch, int mod) {
+    return ka_read_cycle(flag, cur_context, fetch, mod, 0);
+}
+
 /*
  * Write a location in memory.
  *
@@ -4197,6 +4231,10 @@ int Mem_read_ka(int flag, int cur_context, int fetch, int mod) {
 int Mem_write_ka(int flag, int cur_context) {
     t_addr addr = AB;
 
+    if (!modify || AB < 020)
+        ka_sample_pi();
+    modify = 0;
+
     if (AB < 020) {
         set_reg(AB, MB);
     } else {
@@ -4205,7 +4243,8 @@ int Mem_write_ka(int flag, int cur_context) {
         if (addr >= MEMSIZE) {
             nxm_flag = 1;
             check_apr_irq();
-            return 1;
+            /* MC NXM RST completes the write without a receiver. */
+            return nxm_stop != 0;
         }
         if (sim_brk_summ && sim_brk_test(AB, SWMASK('W')))
             watch_stop = 1;
@@ -4848,7 +4887,11 @@ no_fetch:
 in_loop:
 #endif
          if (ind & !pi_rq) {
+#if KA
+             if (ka_read_cycle(pi_cycle | uuo_cycle, 1, 0, 0, 1)) {
+#else
              if (Mem_read(pi_cycle | uuo_cycle, 1, 0, 0)) {
+#endif
 #if PDP6
                  /* MC ILLEG ADDRESS aborts effective-address resolution.
                     Sample PI at the aborted instruction boundary, as for
@@ -6565,6 +6608,12 @@ dpnorm:
               }
 #endif
 
+#if KA
+              /* On the base KA10, 247 is a no-op. Optional ITS
+                 CIRC and WAITS FIX are handled above. */
+              break;
+#endif
+
                /* UUO */
     case 0105: case 0106: case 0107:
     case 0110: case 0111: case 0112: case 0113:
@@ -6595,6 +6644,12 @@ unasign:
               }
 #endif
               f_load_pc = 0;
+#if KA
+              /* The 060/061 UUO uses the same inhibited PC
+                 advance as the 040/041 UUO. The vector JSR
+                 saves the successor of the trapped instruction. */
+              f_pc_inh = 1;
+#endif
 #endif
               break;
 #endif
@@ -6865,9 +6920,12 @@ ld_exe:
                   AB = AR & RMASK;
                   MQ = (uint64)(1) << SC;
                   MQ -= 1;
-                  if (Mem_read(0, 0, 0, f))
+                  if (Mem_read(0, 0, 0, KA ? 0 : f))
                       goto last;
                   AR = MB;
+#if KA
+                  FLAGS &= ~BYTI;
+#endif
                   if ((IR & 06) == 4) {
                       AR = AR >> SCAD;
                       AR &= MQ;
@@ -6890,7 +6948,7 @@ ld_exe:
     case 0131:/* DFN FCE|FAC */
 
 #if !PDP6
-              if (Mem_read(0, 0, 0, 0))
+              if (Mem_read(0, 0, 0, KA))
                   goto last;
               BR = MB;
               AR = get_reg(AC);
@@ -7023,7 +7081,7 @@ ufa:
               case 3:
               case 6:
               case 7:
-                      if (Mem_read(0, 0, 0, 1))
+                      if (Mem_read(0, 0, 0, !KA))
                           goto last;
                       AR = MB;
                       break;
@@ -7128,10 +7186,29 @@ fnorm:
                   if (((SC & 0400) != 0) ^ ((SC & 0200) != 0))
                        fxu_hold_set = 1;
 #endif
+#if KA
+                  /* UFA skips left normalization, but a negative unit
+                   * fraction still requires one right shift (SRM 2.6).
+                   * Otherwise the zero fraction field loses the result. */
+                  if (IR == 0130 &&
+                      (AR & 000777777777600000000000LL) == (FPSBIT|FPNBIT)) {
+                      SC++;
+                      AR = (AR & FPHBIT) | (AR >> 1);
+                  }
+#endif
                   if (IR != 0130 && IR != 0247) {   /* !UFA and WAITS FIX */
 fnormx:
                       while (AR != 0 && ((AR & FPSBIT) != 0) == ((AR & FPNBIT) != 0) &&
                              ((AR & FPNBIT) != 0) == ((AR & FP1BIT) != 0)) {
+#if KA
+                          /* NR NORMAL (KA10-0-NRNL): a negative
+                           * half in AR is normalized regardless of
+                           * the low fraction in MQ. */
+                          if ((IR & 07) == 1 &&
+                              (AR & ~FPRMASK) ==
+                              (FPHBIT|FPSBIT|FPNBIT|FP1BIT))
+                              break;
+#endif
                           SC --;
                           AR <<= 1;
 #if PDP6
@@ -7299,11 +7376,16 @@ pdp6_fp_store:
                       break;
               case 3:
               case 7:
+#if KA
+                      set_reg(AC, AR & FMASK);
+#endif
                       MB = AR;
                       if (Mem_write(0, 0)) {
                          goto last;
                       }
+#if !KA
                       set_reg(AC, AR & FMASK);
+#endif
                       break;
               }
               break;
@@ -7334,7 +7416,7 @@ pdp6_fp_store:
               case 3:
               case 6:
               case 7:
-                      if (Mem_read(0, 0, 0, 1))
+                      if (Mem_read(0, 0, 0, !KA))
                           goto last;
                       AR = MB;
                       break;
@@ -7432,7 +7514,7 @@ pdp6_fp_store:
               case 3:
               case 6:
               case 7:
-                      if (Mem_read(0, 0, 0, 1))
+                      if (Mem_read(0, 0, 0, !KA))
                           goto last;
                       AR = MB;
                       break;
@@ -7629,11 +7711,16 @@ pdp6_fp_store:
                       break;
               case 3:
               case 7:
+#if KA
+                      set_reg(AC, AR & FMASK);
+#endif
                       MB = AR;
                       if (Mem_write(0, 0)) {
                          goto last;
                       }
+#if !KA
                       set_reg(AC, AR & FMASK);
+#endif
                       break;
               }
               break;
@@ -8011,7 +8098,7 @@ pdp6_fp_store:
               case 3:
               case 6:
               case 7:
-                      if (Mem_read(0, 0, 0, 1))
+                      if (Mem_read(0, 0, 0, !KA))
                           goto last;
                       AR = MB;
                       break;
@@ -8086,6 +8173,9 @@ pdp6_fp_store:
 mul_done:
               switch (IR & 07) {
               case 7:
+#if KA
+                      set_reg(AC, AR);
+#endif
                       MB = AR;
                       if (Mem_write(0, 0)) {
                          goto last;
@@ -8107,6 +8197,9 @@ mul_done:
                       }
                       break;
               case 3:
+#if KA
+                      set_reg(AC, AR);
+#endif
                       MB = AR;
                       if (Mem_write(0, 0)) {
                          goto last;
@@ -8135,7 +8228,7 @@ mul_done:
               case 2:
               case 3:
                       AR = BR;
-                      if (Mem_read(0, 0, 0, 1))
+                      if (Mem_read(0, 0, 0, !KA))
                           goto last;
                       BR = MB;
                       break;
@@ -8195,6 +8288,9 @@ mul_done:
                  MQ = (CM(MQ) + 1) & FMASK;
               switch (IR & 03) {
               case 3:
+#if KA
+                      set_reg(AC, AR);
+#endif
                       MB = AR;
                       if (Mem_write(0, 0)) {
                          goto last;
@@ -8233,7 +8329,7 @@ mul_done:
               case 2:
               case 3:
                      AR = BR;
-                     if (Mem_read(0, 0, 0, 1))
+                     if (Mem_read(0, 0, 0, !KA))
                          goto last;
                      BR = MB;
                      break;
@@ -8307,6 +8403,9 @@ mul_done:
               }
               switch (IR & 03) {
               case 3:
+#if KA
+                      set_reg(AC, AR);
+#endif
                       MB = AR;
                       if (Mem_write(0, 0)) {
                          goto last;
@@ -8522,7 +8621,7 @@ mul_done:
 
           /* Branch */
     case 0250:  /* EXCH */ /* FAC|FCE */
-              if (Mem_read(0, 0, 0, 0))
+              if (Mem_read(0, 0, 0, KA))
                   goto last;
               AR = MB;
               MB = BR;
@@ -8549,6 +8648,19 @@ mul_done:
                           set_reg(AC, AR);
                           break;
                       }
+#if KA
+                  }
+                  /* BLT T3 samples pending PI after each completed word,
+                     not only when a SIMH event happens to become due. */
+                  if (pi_pending) {
+                      pi_rq = check_irq_level();
+                      if (pi_rq) {
+                          f_pc_inh = 1;
+                          set_reg(AC, AR);
+                          break;
+                      }
+                  }
+#else
                       /* Allow for interrupt */
                       if (pi_pending) {
                           pi_rq = check_irq_level();
@@ -8559,6 +8671,7 @@ mul_done:
                           }
                       }
                   }
+#endif
                   AB = (AR >> 18) & RMASK;
 #if KL | KS
                   BYF5 = 1;
@@ -9463,7 +9576,11 @@ jrstf:
               break;
 
     case 0266: /* JSA */ /* FBR|SCE */
+#if KA
+              AR = ((AR & RMASK) << 18) | ((kx10_pc + !pi_cycle) & RMASK);
+#else
               AR = ((AR & RMASK) << 18) | ((kx10_pc + 1) & RMASK);
+#endif
               MB = BR;
               set_reg(AC, AR);
 #if !PDP6
@@ -9482,6 +9599,14 @@ jrstf:
                   pc_sect = cur_sect;
 #endif
               kx10_pc = AB;
+#if KA
+              /* JSA enters at E+1 and accepts PI without advancing
+                 the interrupted PC. Non-PI JSA uses the normal advance. */
+              if (pi_cycle) {
+                  kx10_pc = (kx10_pc + 1) & RMASK;
+                  f_pc_inh = 1;
+              }
+#endif
               if (Mem_write(0, 0)) {
                  goto last;
               }
@@ -9830,10 +9955,15 @@ skip_op:
 
     case 0403:    /* SETZB */ /* SAC|SCE */
               MB = AR = 0;              /* SETZ */
+#if KA
+              set_reg(AC, AR);
+#endif
               if (Mem_write(0, 0)) {
                  goto last;
               }
+#if !KA
               set_reg(AC, AR);
+#endif
               break;
 
     case 0404:    /* AND  */ /* FBR|SAC|FCE */
@@ -9929,9 +10059,13 @@ skip_op:
               break;
 
     case 0417:    /* SETMB */ /* SAC|FCE */
-              if (Mem_read(0, 0, 0, 0))
+              if (Mem_read(0, 0, 0, KA))
                   goto last;
               AR = MB;
+#if KA
+              if (Mem_write(0, 0))
+                  goto last;
+#endif
               set_reg(AC, AR);
               break;
 
@@ -10146,10 +10280,15 @@ skip_op:
     case 0453:    /* SETCAB */ /* FBR|SAC|SCE */
               AR = CM(BR);              /* SETCA */
               MB = AR;
+#if KA
+              set_reg(AC, AR);
+#endif
               if (Mem_write(0, 0)) {
                  goto last;
               }
+#if !KA
               set_reg(AC, AR);
+#endif
               break;
 
     case 0454:    /* ORCA  */ /* FBR|SAC|FCE */
@@ -10308,10 +10447,15 @@ skip_op:
               break;
     case 0477:    /* SETOB */  /* SAC|SCE */
               MB = AR = FMASK;          /* SETO */
+#if KA
+              set_reg(AC, AR);
+#endif
               if (Mem_write(0, 0)) {
                   goto last;
               }
+#if !KA
               set_reg(AC, AR);
+#endif
               break;
 
     case 0500:    /* HLL  */ /* FBR|SAC|FCE */
@@ -12421,7 +12565,7 @@ last:
            pi_hold = pi_ov;
            if ((!pi_hold) && f_inst_fetch) {
                 pi_cycle = 0;
-#if PDP6
+#if KA | PDP6
                 /* Successful even-vector data transfer acknowledges the
                    request without retaining a hold (PI BLK RST). */
                 PIR &= ~(0200 >> pi_enc);
