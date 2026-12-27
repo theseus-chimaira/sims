@@ -2516,7 +2516,11 @@ static const char simh_help2[] =
       "3Tar Tool\n"
       " tar is an archiving utility\n\n"
       " The quick and dirty help for the TAR command can be viewed with:\n\n"
+#if defined (__OpenBSD__)
+      "++sim> ! man tar\n\n"
+#else
       "++sim> tar --help\n\n"
+#endif
 #define HLP_CURL        "*Commands File_Tools Curl_Tool"
       "3Curl Tool\n"
       " curl is a utility to transfer a URL\n\n"
@@ -6642,6 +6646,12 @@ FILE *f;
 memset (toolversion, 0, sizeof(toolversion));
 toolpath = sim_get_tool_path (tool);
 if (toolpath[0]) {
+#if defined (__OpenBSD__)
+    /* The base-system tar has no --version option.  Report its path
+       instead, so tool availability does not depend on GNU options. */
+    if (strcmp (tool, "tar") == 0)
+        return toolpath;
+#endif
     snprintf (versioncmd, sizeof (versioncmd), "%s --version", tool);
     if ((f = popen (versioncmd, "r"))) {
         do {

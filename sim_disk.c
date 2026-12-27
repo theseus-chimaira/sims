@@ -7026,10 +7026,15 @@ if (tarfiles) {
         }
     else {
         sim_printf ("Extracting test disk containers from: %s\n", tarfiles[0]);
+#if defined (__OpenBSD__)
+        /* The base-system tar needs explicit gzip decompression. */
+        snprintf (cmd, sizeof (cmd), "xzf \"%s\"", tarfiles[0]);
+#else
         if (strchr (tarfiles[0], ' '))
             snprintf (cmd, sizeof (cmd), "xf \"%s\"", tarfiles[0]);
         else
             snprintf (cmd, sizeof (cmd), "xf %s", tarfiles[0]);
+#endif
         tar_cmd (0, cmd);
         dskfiles = sim_get_filelist ("*.dsk.meta");
         sim_printf ("Extracted test disk containers:\n");
