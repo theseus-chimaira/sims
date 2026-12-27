@@ -251,7 +251,11 @@ UNIT * volatile sim_wallclock_queue = QUEUE_LIST_END;
 UNIT * volatile sim_wallclock_entry = NULL;
 #endif
 
+/* Bound calibration time on hosts with coarse sleep granularity, while
+   retaining enough samples to average timer quantization. */
 #define sleep1Samples       100
+#define sleepMinSamples      10
+#define sleepSampleTime     100     /* milliseconds per measurement */
 
 static uint32 _compute_minimum_sleep (void)
 {
@@ -260,25 +264,25 @@ uint32 i, tot, tim;
 sim_os_set_thread_priority (PRIORITY_ABOVE_NORMAL);
 #if defined(MS_MIN_GRANULARITY) && (MS_MIN_GRANULARITY != 1)
 real_sim_idle_ms_sleep (2);         /* Start sampling on a tick boundary */
-for (i = 0, tot = 0; i < sleep1Samples; i++)
+for (i = 0, tot = 0; (i < sleep1Samples) && ((i < sleepMinSamples) || (tot < sleepSampleTime)); i++)
     tot += real_sim_idle_ms_sleep (1);
-tim = tot / sleep1Samples;          /* Truncated average */
+tim = tot / i;                      /* Truncated average */
 real_sim_os_sleep_min_ms = tim;
 real_sim_idle_ms_sleep (2);         /* Start sampling on a tick boundary */
-for (i = 0, tot = 0; i < sleep1Samples; i++)
+for (i = 0, tot = 0; (i < sleep1Samples) && ((i < sleepMinSamples) || (tot < sleepSampleTime)); i++)
     tot += real_sim_idle_ms_sleep (real_sim_os_sleep_min_ms + 1);
-tim = tot / sleep1Samples;          /* Truncated average */
+tim = tot / i;                      /* Truncated average */
 real_sim_os_sleep_inc_ms = tim - real_sim_os_sleep_min_ms;
 #endif /* defined(MS_MIN_GRANULARITY) && (MS_MIN_GRANULARITY != 1) */
 sim_idle_ms_sleep (2);              /* Start sampling on a tick boundary */
-for (i = 0, tot = 0; i < sleep1Samples; i++)
+for (i = 0, tot = 0; (i < sleep1Samples) && ((i < sleepMinSamples) || (tot < sleepSampleTime)); i++)
     tot += sim_idle_ms_sleep (1);
-tim = tot / sleep1Samples;          /* Truncated average */
+tim = tot / i;                      /* Truncated average */
 sim_os_sleep_min_ms = tim;
 sim_idle_ms_sleep (2);              /* Start sampling on a tick boundary */
-for (i = 0, tot = 0; i < sleep1Samples; i++)
+for (i = 0, tot = 0; (i < sleep1Samples) && ((i < sleepMinSamples) || (tot < sleepSampleTime)); i++)
     tot += sim_idle_ms_sleep (sim_os_sleep_min_ms + 1);
-tim = tot / sleep1Samples;          /* Truncated average */
+tim = tot / i;                      /* Truncated average */
 sim_os_sleep_inc_ms = tim - sim_os_sleep_min_ms;
 sim_os_set_thread_priority (PRIORITY_NORMAL);
 return sim_os_sleep_min_ms;
