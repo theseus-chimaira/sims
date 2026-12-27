@@ -273,7 +273,8 @@ print_line(UNIT * uptr, int chan, int unit)
     if (uptr->u4 == 1)
         lpr_chan9[chan] = 1;
 #ifdef I7010
-    if (uptr->u4 >= uptr->u6)
+    /* Channel 12 is the last line before the automatic form feed. */
+    if (uptr->u4 == uptr->u6 - 1)
         lpr_chan12[chan] = 1;
 #endif
 
@@ -367,7 +368,7 @@ uint32 lpr_cmd(UNIT * uptr, uint16 cmd, uint16 dev)
             sim_debug(DEBUG_DATA, &lpr_dev, "%d: Feed %d %d %d\n", u,
                         uptr->u6, uptr->u4, i);
  break;
-             case 12:   i = (uptr->u6/2) - uptr->u4; break;
+             case 12:   i = uptr->u6 - 1 - uptr->u4; break;
              }
              if (i == 0)
                 break;
@@ -395,7 +396,7 @@ uint32 lpr_cmd(UNIT * uptr, uint16 cmd, uint16 dev)
              }
              break;
         }
-        if (uptr->u4 == uptr->u6)
+        if (uptr->u4 == uptr->u6 - 1)
             lpr_chan12[chan] = 1;
 #endif
         if (uptr->u4 == 1)
