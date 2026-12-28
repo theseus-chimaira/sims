@@ -565,8 +565,8 @@ if ((cptr == NULL) || (*cptr == 0)) {
         return -1;                                  /* no place */
     if ((strlen(default_host) >= host_len) || (strlen(default_port) >= port_len))
         return -1;                                  /* no room */
-    strlcpy (host, default_host, host_len);
-    strlcpy (port, default_port, port_len);
+    snprintf (host, host_len, "%s", default_host);
+    snprintf (port, port_len, "%s", default_port);
     return 0;
     }
 memset (default_pbuf, 0, sizeof(default_pbuf));
@@ -602,7 +602,7 @@ if (port)                                               /* port wanted? */
         if (strlen(portp) >= port_len)
             return -1;                                  /* no room */
         else
-            strlcpy (port, portp, port_len);
+            snprintf (port, port_len, "%s", portp);
         }
 if ((hostp != NULL) && (*hostp != '\0')) {
     if (']' == hostp[strlen(hostp)-1]) {
@@ -620,19 +620,19 @@ if (host) {                                             /* host wanted? */
             return -1;                                  /* no room */
         else
             if (('\0' != hostp[0]) || (default_host == NULL))
-                strlcpy (host, hostp, host_len);
+                snprintf (host, host_len, "%s", hostp);
             else
                 if (strlen(default_host) >= host_len)
                     return -1;                          /* no room */
                 else
-                    strlcpy (host, default_host, host_len);
+                    snprintf (host, host_len, "%s", default_host);
         }
     else {
         if (default_host) {
             if (strlen(default_host) >= host_len)
                 return -1;                              /* no room */
             else
-                strlcpy (host, default_host, host_len);
+                snprintf (host, host_len, "%s", default_host);
             }
         }
     }
@@ -752,7 +752,7 @@ while ((*acl != '\0') && !done) {
     else {
         if (strlen (acl) >= sizeof (rule))
             break;                  /* Too big - error */
-        strlcpy (rule, acl + 1, sizeof(rule));
+        snprintf (rule, sizeof(rule), "%s", acl + 1);
         }
     acl += strlen (rule) + 1 + (cc != NULL);
     c = strchr (rule, '/');
